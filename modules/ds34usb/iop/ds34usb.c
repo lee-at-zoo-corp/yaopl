@@ -80,6 +80,7 @@ ds34usb_device ds34pad[MAX_PADS];
 int usb_probe(int devId)
 {
     UsbDeviceDescriptor *device = NULL;
+    UsbEndpointDescriptor *input, *output;
 
     DPRINTF("DS34USB: probe: devId=%i\n", devId);
 
@@ -92,7 +93,7 @@ int usb_probe(int devId)
     if (device->idVendor == DS34_VID && (device->idProduct == DS3_PID || device->idProduct == DS4_PID || device->idProduct == DS4_PID_SLIM))
         return 1;
 
-    return 0;
+    return xboxusb_find_endpoints(devId, UsbGetDeviceStaticDescriptor(devId, device, USB_DT_CONFIG), &input, &output);
 }
 
 int usb_connect(int devId)
@@ -101,7 +102,8 @@ int usb_connect(int devId)
     UsbDeviceDescriptor *device;
     UsbConfigDescriptor *config;
     UsbInterfaceDescriptor *interface;
-    UsbEndpointDescriptor *endpoint;
+    UsbEndpointDescriptor *endpoint, *xbox_input, *xbox_output;
+    int is_xbox;
 
     DPRINTF("DS34USB: connect: devId=%i\n", devId);
 
@@ -115,19 +117,28 @@ int usb_connect(int devId)
         return 1;
     }
 
+    device = UsbGetDeviceStaticDescriptor(devId, NULL, USB_DT_DEVICE);
+    if (device == NULL)
+        return 1;
+    config = UsbGetDeviceStaticDescriptor(devId, device, USB_DT_CONFIG);
+    if (config == NULL)
+        return 1;
+
+    is_xbox = xboxusb_find_endpoints(devId, config, &xbox_input, &xbox_output);
     PollSema(ds34pad[pad].sema);
 
     ds34pad[pad].devId = devId;
-
     ds34pad[pad].status = DS34USB_STATE_AUTHORIZED;
-
     ds34pad[pad].controlEndp = UsbOpenEndpoint(devId, NULL);
-
-    device = (UsbDeviceDescriptor *)UsbGetDeviceStaticDescriptor(devId, NULL, USB_DT_DEVICE);
-    config = (UsbConfigDescriptor *)UsbGetDeviceStaticDescriptor(devId, device, USB_DT_CONFIG);
     interface = (UsbInterfaceDescriptor *)((char *)config + config->bLength);
 
-    if (device->idProduct == DS3_PID) {
+    if (is_xbox) {
+        ds34pad[pad].type = XBOX_USB;
+        ds34pad[pad].xbox_product = device->idProduct;
+        ds34pad[pad].interruptEndp = UsbOpenEndpointAligned(devId, xbox_input);
+        ds34pad[pad].outEndp = UsbOpenEndpointAligned(devId, xbox_output);
+        epCount = -1;
+    } else if (device->idProduct == DS3_PID) {
         ds34pad[pad].type = DS3;
         epCount = interface->bNumEndpoints - 1;
     } else {
@@ -137,7 +148,7 @@ int usb_connect(int devId)
 
     endpoint = (UsbEndpointDescriptor *)UsbGetDeviceStaticDescriptor(devId, NULL, USB_DT_ENDPOINT);
 
-    do {
+    while (epCount-- >= 0 && endpoint != NULL) {
         if (endpoint->bmAttributes == USB_ENDPOINT_XFER_INT) {
             if ((endpoint->bEndpointAddress & USB_ENDPOINT_DIR_MASK) == USB_DIR_IN && ds34pad[pad].interruptEndp < 0) {
                 ds34pad[pad].interruptEndp = UsbOpenEndpointAligned(devId, endpoint);
@@ -150,17 +161,20 @@ int usb_connect(int devId)
         }
 
         endpoint = (UsbEndpointDescriptor *)((char *)endpoint + endpoint->bLength);
+    }
 
-    } while (epCount--);
-
-    if (ds34pad[pad].interruptEndp < 0 || ds34pad[pad].outEndp < 0) {
+    if (ds34pad[pad].controlEndp < 0 || ds34pad[pad].interruptEndp < 0 || ds34pad[pad].outEndp < 0) {
         usb_release(pad);
         return 1;
     }
 
     ds34pad[pad].status |= DS34USB_STATE_CONNECTED;
 
-    UsbSetDeviceConfiguration(ds34pad[pad].controlEndp, config->bConfigurationValue, usb_config_set, (void *)pad);
+    if (UsbSetDeviceConfiguration(ds34pad[pad].controlEndp, config->bConfigurationValue, usb_config_set,
+                                  (void *)((ds34pad[pad].xbox.generation << 2) | pad)) != USB_RC_OK) {
+        usb_release(pad);
+        return 1;
+    }
     SignalSema(ds34pad[pad].sema);
 
     return 0;
@@ -198,6 +212,13 @@ static void usb_release(int pad)
     ds34pad[pad].outEndp = -1;
     ds34pad[pad].devId = -1;
     ds34pad[pad].status = DS34USB_STATE_DISCONNECTED;
+    xboxusb_reset(&ds34pad[pad].xbox);
+    if (ds34pad[pad].type == XBOX_USB) {
+        ds34pad[pad].data[0] = 0xFF;
+        ds34pad[pad].data[1] = 0xFF;
+        mips_memset(&ds34pad[pad].data[2], 0x7F, 4);
+        mips_memset(&ds34pad[pad].data[6], 0, 12);
+    }
 
     SignalSema(ds34pad[pad].sema);
 }
@@ -224,10 +245,29 @@ static void usb_cmd_cb(int resultCode, int bytes, void *arg)
     SignalSema(ds34pad[pad].cmd_sema);
 }
 
+static void xbox_transfer_complete(int result, int bytes, void *arg)
+{
+    unsigned int token = (unsigned int)arg;
+    XboxUsbPad *xbox = &ds34pad[token & 3].xbox;
+
+    // A completion already queued by USBD can outlive the device's endpoints.
+    xboxusb_complete(xbox, token >> 2, result, bytes);
+}
+
 static void usb_config_set(int result, int count, void *arg)
 {
-    int pad = (int)arg;
+    unsigned int token = (unsigned int)arg;
+    int pad = token & 3;
     u8 led[4];
+
+    if (result != USB_RC_OK || token >> 2 != ds34pad[pad].xbox.generation ||
+        ds34pad[pad].devId < 0)
+        return;
+
+    if (ds34pad[pad].type == XBOX_USB) {
+        ds34pad[pad].status |= DS34USB_STATE_CONFIGURED | DS34USB_STATE_RUNNING;
+        return;
+    }
 
     PollSema(ds34pad[pad].sema);
 
@@ -487,7 +527,7 @@ static int LEDRUM(u8 *led, u8 lrum, u8 rrum, int pad)
 
     WaitSema(ds34pad[pad].sema);
 
-    if (ds34pad[pad].update_rum) {
+    if (ds34pad[pad].type != XBOX_USB && ds34pad[pad].update_rum) {
         ret = LEDRumble(led, lrum, rrum, pad);
 
         if (ret == USB_RC_OK)
@@ -536,6 +576,18 @@ void ds34usb_get_data(char *dst, int size, int port)
 
     WaitSema(ds34pad[port].sema);
 
+    if (ds34pad[port].type == XBOX_USB) {
+        XboxUsbPad *xbox = &ds34pad[port].xbox;
+        if (ds34pad[port].status & DS34USB_STATE_RUNNING) {
+            xboxusb_poll(xbox, ds34pad[port].interruptEndp, ds34pad[port].outEndp,
+                         ds34pad[port].xbox_product, &ds34pad[port].ds2,
+                         xbox_transfer_complete, (void *)((xbox->generation << 2) | port));
+        }
+        mips_memcpy(dst, ds34pad[port].data, size);
+        SignalSema(ds34pad[port].sema);
+        return;
+    }
+
     PollSema(ds34pad[port].sema);
 
     ret = UsbInterruptTransfer(ds34pad[port].interruptEndp, usb_buf, MAX_BUFFER_SIZE, usb_data_cb, (void *)port);
@@ -560,6 +612,9 @@ int ds34usb_get_bdaddr(u8 *data, int port)
     int i, ret;
 
     if (port >= MAX_PADS)
+        return 0;
+
+    if (ds34pad[port].type == XBOX_USB)
         return 0;
 
     if (ds34pad[port].update_rum) {
@@ -615,6 +670,11 @@ void ds34usb_set_bdaddr(u8 *data, int port)
         return;
 
     WaitSema(ds34pad[port].sema);
+
+    if (ds34pad[port].type == XBOX_USB) {
+        SignalSema(ds34pad[port].sema);
+        return;
+    }
 
     PollSema(ds34pad[port].cmd_sema);
 

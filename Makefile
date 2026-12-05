@@ -611,7 +611,8 @@ $(EE_OBJS_DIR)libds34usb.a: modules/ds34usb/ee/libds34usb.a
 modules/ds34usb/ee/libds34usb.a: modules/ds34usb/ee
 	$(MAKE) -C $<
 
-modules/ds34usb/iop/ds34usb.irx: modules/ds34usb/iop
+modules/ds34usb/iop/ds34usb.irx: modules/ds34usb/iop modules/ds34usb/iop/ds34usb.c modules/ds34usb/iop/ds34usb.h \
+                                        modules/usb/xboxusb/xboxusb.c modules/usb/xboxusb/xboxusb.h
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)ds34usb.c: modules/ds34usb/iop/ds34usb.irx | $(EE_ASM_DIR)
@@ -623,7 +624,8 @@ modules/pademu/bt_pademu.irx: modules/pademu
 $(EE_ASM_DIR)bt_pademu.c: modules/pademu/bt_pademu.irx
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/pademu/usb_pademu.irx: modules/pademu
+modules/pademu/usb_pademu.irx: modules/pademu modules/pademu/ds34usb.c modules/pademu/ds34usb.h \
+                                        modules/usb/xboxusb/xboxusb.c modules/usb/xboxusb/xboxusb.h
 	$(MAKE) -C $< USE_USB=1
 
 $(EE_ASM_DIR)usb_pademu.c: modules/pademu/usb_pademu.irx

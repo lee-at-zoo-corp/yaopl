@@ -4,7 +4,8 @@ ifeq ($(USE_USB),1)
 IOP_BIN = usb_pademu.irx
 IOP_CFLAGS += -DUSB
 IOP_OBJS_DIR = obj.usb/
-IOP_OBJS += ds34usb.o
+IOP_OBJS += ds34usb.o xboxusb.o
+IOP_INCS += -I../usb/xboxusb
 endif
 
 ifeq ($(USE_BT),1)
@@ -24,3 +25,11 @@ IOP_INCS += -I../../include/
 include $(PS2SDK)/Defs.make
 include ../Rules.bin.make
 include $(PS2SDK)/samples/Makefile.iopglobal
+
+ifeq ($(USE_USB),1)
+$(IOP_OBJS_DIR)ds34usb.o: ds34usb.h ../usb/xboxusb/xboxusb.h
+
+$(IOP_OBJS_DIR)xboxusb.o: ../usb/xboxusb/xboxusb.c ../usb/xboxusb/xboxusb.h
+	$(DIR_GUARD)
+	$(IOP_C_COMPILE) -c $< -o $@
+endif

@@ -4,6 +4,7 @@
 #include "irx.h"
 
 #include <ds34common.h>
+#include "xboxusb.h"
 
 #define DS3       0
 #define DS4       1
@@ -12,6 +13,8 @@
 
 #define MODEL_GUITAR 1
 #define MODEL_PS2    3
+
+#define XBOX_USB 4
 
 #define MAX_BUFFER_SIZE 64 // Size of general purpose data buffer
 
@@ -25,9 +28,11 @@ typedef struct _usb_ds34
     int controlEndp;
     int interruptEndp;
     int outEndp;
+    u16 xbox_product;
+    XboxUsbPad xbox;
     u8 enabled;
     u8 status;
-    u8 type;      // 0 - ds3, 1 - ds4, 2 - guitar hero guitar, 3 - rock band guitar
+    u8 type;
     u8 oldled[4]; // rgb for ds4 and blink
     u8 lrum;
     u8 rrum;
