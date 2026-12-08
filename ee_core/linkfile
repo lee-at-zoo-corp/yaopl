@@ -14,9 +14,9 @@
 ENTRY(_start);
 
 MEMORY {
-	ram84	: ORIGIN = 0x00084000, LENGTH = 77312 /* 0x00084000 - 0x00096E00: free */
-	stack	: ORIGIN = 0x00096E00, LENGTH = 512   /* 0x00096E00 - 0x00097000: free */
-	modules	: ORIGIN = 0x00097000, LENGTH = 228K  /* 0x00097000 - 0x000D0000: free */
+	ram84	: ORIGIN = 0x00084000, LENGTH = 79360 /* 0x00084000 - 0x00097600: free */
+	stack	: ORIGIN = 0x00097600, LENGTH = 512   /* 0x00097600 - 0x00097800: free */
+	modules	: ORIGIN = 0x00097800, LENGTH = 226K  /* 0x00097800 - 0x000D0000: free */
 	ramD0	: ORIGIN = 0x000D0000, LENGTH = 192K  /* 0x000D0000 - 0x00100000: usually free, but some games use it. */
 }
 
@@ -106,7 +106,7 @@ SECTIONS {
 	/* Symbols needed by crt0.s.  */
 	PROVIDE(_heap_size = -1);
 	PROVIDE(_stack = .);
-	PROVIDE(_stack_size = 0x00097000 - _stack);	/* Any remaining space up to the module storage region, is available for the stack. */
+	PROVIDE(_stack_size = ORIGIN(modules) - _stack);	/* Any remaining space up to the module storage region, is available for the stack. */
 
 	_end = _stack + _stack_size ;
 	PROVIDE(end = _end);

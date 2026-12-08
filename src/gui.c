@@ -31,6 +31,14 @@
 // Last Played Auto Start
 #include <time.h>
 
+#ifdef TAILSCALE
+#include <timer.h>
+#include "include/tailscale.h"
+#include "button_capture.h"
+#include "login_qr.h"
+#include "crypto.h"
+#endif
+
 static int gScheduledOps;
 static int gCompletedOps;
 static int gTerminate;
@@ -739,31 +747,234 @@ reselect_video_mode:
     }
 }
 
+#ifdef TAILSCALE
+static bool guiTailscaleQr(const char *url, unsigned int checks, const char *status)
+{
+    TailscaleLoginQr qr;
+    if (!tailscale_login_qr_encode(&qr, url))
+        return false;
+
+    int size = tailscale_login_qr_size(&qr);
+    int zoom = (screenHeight - 90) / size;
+    int extent = zoom * size;
+    int left = (screenWidth - extent) / 2;
+    int top = (screenHeight - extent) / 2;
+    guiStartFrame();
+    rmDrawRect(0, 0, screenWidth, screenHeight, gColBlack);
+    rmDrawRectEdges(left, top, left + extent, top + extent, gColWhite);
+    for (int y = 0; y < size; y++) {
+        int moduleTop = top + y * zoom;
+        for (int x = 0; x < size; x++) {
+            if (tailscale_login_qr_black(&qr, x, y)) {
+                int moduleLeft = left + x * zoom;
+                rmDrawRectEdges(moduleLeft, moduleTop, moduleLeft + zoom, moduleTop + zoom, gColBlack);
+            }
+        }
+    }
+    fntRenderString(gTheme->fonts[0], screenWidth / 2, 16, ALIGN_CENTER, 0, 0,
+                    "Scan the QR code to sign in to Tailscale.", gColWhite);
+    char progress[80];
+    snprintf(progress, sizeof(progress), "%s. Checks: %u", status, checks);
+    fntRenderString(gTheme->fonts[0], screenWidth / 2, screenHeight - 28, ALIGN_CENTER, 0, 0, progress, gColWhite);
+    guiEndFrame();
+    return true;
+}
+
+static void guiTailscaleAddressPending(void)
+{
+    guiRenderTextScreen("Getting Tailscale IP address...");
+}
+
+static bool guiCaptureTailscaleSeed(uint8_t seed[32])
+{
+    // Aim for roughly 48 taps to keep sign-in brief. Each tap typically contributes
+    // two changes from the press and release.
+    const unsigned int button_changes_to_capture = 96;
+    TailscaleButtonCapture capture;
+    tailscale_buttons_start(&capture);
+    int cancel = gSelectButton == KEY_CIRCLE ? KEY_CROSS : KEY_CIRCLE;
+    bool cancelled = false;
+    char progress[64];
+
+    while (capture.transitions < button_changes_to_capture && !cancelled) {
+        guiStartFrame();
+        readPads();
+        // The three-button chord cancels while leaving all individual buttons available.
+        cancelled = getKeyPressed(cancel) && getKeyPressed(gSelectButton) && getKeyPressed(KEY_START);
+        uint16_t buttons = 0;
+        for (unsigned int i = 1; i <= 16; i++) {
+            if (getKeyPressed(i))
+                buttons |= 1u << (i - 1);
+        }
+        tailscale_buttons_sample(&capture, cpu_ticks(), buttons);
+        rmDrawRect(0, 0, screenWidth, screenHeight, gColDarker);
+        snprintf(progress, sizeof(progress), "Mash controller buttons (%u / %u)", capture.transitions, button_changes_to_capture);
+        fntRenderString(gTheme->fonts[0], screenWidth / 2, screenHeight / 2, ALIGN_CENTER, 0, 0,
+                        progress, gTheme->textColor);
+        fntRenderString(gTheme->fonts[0], screenWidth / 2, (screenHeight / 2) + 25, ALIGN_CENTER, 0, 0,
+                        "Start + Cross + Circle to cancel", gTheme->textColor);
+        guiEndFrame();
+    }
+
+    bool captured = tailscale_buttons_finish(&capture, seed);
+    if (!cancelled && !captured)
+        guiMsgBox("Could not capture enough controller input for Tailscale.", 0, diaNetConfig);
+    return !cancelled && captured;
+}
+
+static bool guiTailscaleConnect(void)
+{
+    TailscaleIdentityStatus identity = tailscaleIdentityStatus();
+    if (identity == TAILSCALE_IDENTITY_UNREADABLE) {
+        guiMsgBox("Could not read the Tailscale identity on the OPL settings device.", 0, diaNetConfig);
+        return false;
+    }
+
+    uint8_t seed[32];
+    bool new_identity = identity == TAILSCALE_IDENTITY_MISSING;
+    if (new_identity && !guiCaptureTailscaleSeed(seed)) {
+        crypto_zero(seed, sizeof(seed));
+        return false;
+    }
+
+    guiRenderTextScreen("Connecting to Tailscale...");
+    const char *error = tailscaleConnect(new_identity ? seed : NULL, guiTailscaleQr, guiTailscaleAddressPending);
+    crypto_zero(seed, sizeof(seed));
+    if (error)
+        guiMsgBox(error, 0, diaNetConfig);
+    return error == NULL;
+}
+#endif
+
+enum {
+    NET_ADDRESS_STATIC,
+    NET_ADDRESS_DHCP,
+    NET_ADDRESS_TAILSCALE,
+};
+
+static volatile int dhcp_renew_pending;
+static int dhcp_renew_result;
+
+enum {
+    NET_ADDRESS_IP,
+    NET_ADDRESS_MASK,
+    NET_ADDRESS_GATEWAY,
+    NET_ADDRESS_DNS,
+    NET_ADDRESS_FIELD_COUNT,
+};
+
+static struct
+{
+    int field;
+    int *settings;
+    int draft[4];
+} netAddressFields[NET_ADDRESS_FIELD_COUNT] = {
+    [NET_ADDRESS_IP] = {NETCFG_PS2_IP_ADDR_0, ps2_ip},
+    [NET_ADDRESS_MASK] = {NETCFG_PS2_NETMASK_0, ps2_netmask},
+    [NET_ADDRESS_GATEWAY] = {NETCFG_PS2_GATEWAY_0, ps2_gateway},
+    [NET_ADDRESS_DNS] = {NETCFG_PS2_DNS_0, ps2_dns},
+};
+
+static int netAddressDisplayType;
+
+static void readStaticAddressDraft(void)
+{
+    for (size_t i = 0; i < NET_ADDRESS_FIELD_COUNT; i++)
+        for (int octet = 0; octet < 4; octet++)
+            diaGetInt(diaNetConfig, netAddressFields[i].field + octet, &netAddressFields[i].draft[octet]);
+}
+
+static bool showNetAddressFields(int addressType)
+{
+    if (netAddressDisplayType == NET_ADDRESS_STATIC && addressType != NET_ADDRESS_STATIC)
+        readStaticAddressDraft();
+    netAddressDisplayType = addressType;
+
+    u8 lease[NET_ADDRESS_FIELD_COUNT][4];
+    bool hasLease = addressType == NET_ADDRESS_DHCP &&
+                    ethGetDHCPLease(lease[NET_ADDRESS_IP], lease[NET_ADDRESS_MASK],
+                                    lease[NET_ADDRESS_GATEWAY], lease[NET_ADDRESS_DNS]) == 0;
+    for (size_t i = 0; i < NET_ADDRESS_FIELD_COUNT; i++) {
+        for (int octet = 0; octet < 4; octet++) {
+            int value = hasLease ? lease[i][octet] : 0;
+            if (addressType == NET_ADDRESS_STATIC)
+                value = netAddressFields[i].draft[octet];
+            diaSetInt(diaNetConfig, netAddressFields[i].field + octet, value);
+        }
+    }
+    return hasLease;
+}
+
+static void renewDhcp(void)
+{
+    dhcp_renew_result = ethRenewDHCP();
+    dhcp_renew_pending = 0;
+}
+
+static void guiRenewDhcp(void)
+{
+    // The explicit renewal applies DHCP immediately and leaves other dialog edits pending.
+    ps2_ip_use_dhcp = NET_ADDRESS_DHCP;
+    dhcp_renew_pending = 1;
+    if (ioPutRequest(IO_CUSTOM_SIMPLEACTION, &renewDhcp) != IO_OK) {
+        dhcp_renew_pending = 0;
+        dhcp_renew_result = ERROR_ETH_DHCP_FAIL;
+    } else {
+        while (dhcp_renew_pending)
+            guiRenderTextScreen(_l(_STR_PLEASE_WAIT));
+    }
+
+    bool hasLease = showNetAddressFields(NET_ADDRESS_DHCP);
+    if (dhcp_renew_result == 0 && hasLease)
+        return;
+    if (dhcp_renew_result == ERROR_ETH_MODULE_UDPBD_ACTIVE) {
+        guiMsgBox(_l(_STR_NETWORK_UDPBD_ACTIVE), 0, diaNetConfig);
+        return;
+    }
+
+    char message[128];
+    int text = _STR_NETWORK_ERROR_DHCP_FAIL;
+    if (dhcp_renew_result == ERROR_ETH_LINK_FAIL)
+        text = _STR_NETWORK_ERROR_LINK_FAIL;
+    else if (dhcp_renew_result == ERROR_ETH_MODULE_NETIF_FAILURE)
+        text = _STR_NETWORK_STARTUP_ERROR_NETIF;
+    int error = dhcp_renew_result != 0 ? dhcp_renew_result : ERROR_ETH_DHCP_FAIL;
+    snprintf(message, sizeof(message), _l(text), error);
+    guiMsgBox(message, 0, diaNetConfig);
+}
+
 static int netConfigUpdater(int modified)
 {
-    int showAdvancedOptions, isNetBIOS, isDHCPEnabled, i;
+    int showAdvancedOptions, shareAddressType, addressType, i;
 
     if (modified) {
+        int localEditable = 1;
+#ifdef TAILSCALE
+        localEditable = !tailscaleActive();
+#endif
         diaGetInt(diaNetConfig, NETCFG_SHOW_ADVANCED_OPTS, &showAdvancedOptions);
 
-        diaGetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_TYPE, &isDHCPEnabled);
-        diaGetInt(diaNetConfig, NETCFG_SHARE_ADDR_TYPE, &isNetBIOS);
-        diaSetVisible(diaNetConfig, NETCFG_SHARE_NB_ADDR, isNetBIOS);
+        diaGetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_TYPE, &addressType);
+        if (localEditable && addressType != netAddressDisplayType)
+            showNetAddressFields(addressType);
+        diaGetInt(diaNetConfig, NETCFG_SHARE_ADDR_TYPE, &shareAddressType);
+        diaSetVisible(diaNetConfig, NETCFG_SHARE_NB_ADDR, shareAddressType == SMB_ADDRESS_NETBIOS);
+        diaSetVisible(diaNetConfig, NETCFG_SHARE_HOSTNAME, shareAddressType == SMB_ADDRESS_HOSTNAME);
 
         for (i = 0; i < 4; i++) {
-            diaSetVisible(diaNetConfig, NETCFG_SHARE_IP_ADDR_0 + i, !isNetBIOS);
+            diaSetVisible(diaNetConfig, NETCFG_SHARE_IP_ADDR_0 + i, shareAddressType == SMB_ADDRESS_IP);
 
-            diaSetEnabled(diaNetConfig, NETCFG_PS2_IP_ADDR_0 + i, !isDHCPEnabled);
-            diaSetEnabled(diaNetConfig, NETCFG_PS2_NETMASK_0 + i, !isDHCPEnabled);
-            diaSetEnabled(diaNetConfig, NETCFG_PS2_GATEWAY_0 + i, !isDHCPEnabled);
-            diaSetEnabled(diaNetConfig, NETCFG_PS2_DNS_0 + i, !isDHCPEnabled);
+            diaSetEnabled(diaNetConfig, NETCFG_PS2_IP_ADDR_0 + i, localEditable && addressType == NET_ADDRESS_STATIC);
+            diaSetEnabled(diaNetConfig, NETCFG_PS2_NETMASK_0 + i, localEditable && addressType == NET_ADDRESS_STATIC);
+            diaSetEnabled(diaNetConfig, NETCFG_PS2_GATEWAY_0 + i, localEditable && addressType == NET_ADDRESS_STATIC);
+            diaSetEnabled(diaNetConfig, NETCFG_PS2_DNS_0 + i, localEditable && addressType == NET_ADDRESS_STATIC);
         }
 
         for (i = 0; i < 3; i++)
-            diaSetVisible(diaNetConfig, NETCFG_SHARE_IP_ADDR_DOT_0 + i, !isNetBIOS);
+            diaSetVisible(diaNetConfig, NETCFG_SHARE_IP_ADDR_DOT_0 + i, shareAddressType == SMB_ADDRESS_IP);
 
         diaSetEnabled(diaNetConfig, NETCFG_SHARE_PORT, showAdvancedOptions);
-        diaSetEnabled(diaNetConfig, NETCFG_ETHOPMODE, showAdvancedOptions);
+        diaSetEnabled(diaNetConfig, NETCFG_ETHOPMODE, localEditable && showAdvancedOptions);
     }
 
     return 0;
@@ -772,9 +983,24 @@ static int netConfigUpdater(int modified)
 void guiShowNetConfig(void)
 {
     size_t i;
+    char hostname[SMB_HOSTNAME_SIZE];
+    static char hostnameLabel[32];
+    bool tailscale_changed = false;
+#ifdef TAILSCALE
+reload_tailscale_settings:;
+    uint8_t overlay[4] = {0};
+    bool overlay_active = tailscaleAddress(overlay);
+    const unsigned int overlay_mask[] = {255, 192, 0, 0};
+    diaSetLabel(diaNetConfig, NETCFG_TAILSCALE,
+                overlay_active ? "Disconnect tailscale" : "Use tailscale");
+#else
+    const bool overlay_active = false;
+    const uint8_t overlay[4] = {0};
+    const unsigned int overlay_mask[4] = {0};
+#endif
     const char *ethOpModes[] = {_l(_STR_AUTO), _l(_STR_ETH_100MFDX), _l(_STR_ETH_100MHDX), _l(_STR_ETH_10MFDX), _l(_STR_ETH_10MHDX), NULL};
-    const char *addrConfModes[] = {_l(_STR_ADDR_TYPE_IP), _l(_STR_ADDR_TYPE_NETBIOS), NULL};
-    const char *ipAddrConfModes[] = {_l(_STR_IP_ADDRESS_TYPE_STATIC), _l(_STR_IP_ADDRESS_TYPE_DHCP), NULL};
+    const char *addrConfModes[] = {_l(_STR_ADDR_TYPE_IP), _l(_STR_ADDR_TYPE_HOSTNAME), overlay_active ? NULL : _l(_STR_ADDR_TYPE_NETBIOS), NULL};
+    const char *ipAddrConfModes[] = {_l(_STR_IP_ADDRESS_TYPE_STATIC), _l(_STR_IP_ADDRESS_TYPE_DHCP), overlay_active ? "Tailscale" : NULL, NULL};
     diaSetEnum(diaNetConfig, NETCFG_PS2_IP_ADDR_TYPE, ipAddrConfModes);
     diaSetEnum(diaNetConfig, NETCFG_SHARE_ADDR_TYPE, addrConfModes);
     diaSetEnum(diaNetConfig, NETCFG_ETHOPMODE, ethOpModes);
@@ -784,28 +1010,33 @@ void guiShowNetConfig(void)
     diaSetEnabled(diaNetConfig, NETCFG_ETHOPMODE, 0);
     diaSetEnabled(diaNetConfig, NETCFG_SHARE_PORT, 0);
 
-    diaSetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_TYPE, ps2_ip_use_dhcp);
-    diaSetInt(diaNetConfig, NETCFG_SHARE_ADDR_TYPE, gPCShareAddressIsNetBIOS);
-    diaSetVisible(diaNetConfig, NETCFG_SHARE_NB_ADDR, gPCShareAddressIsNetBIOS);
-    diaSetInt(diaNetConfig, NETCFG_SHARE_NB_ADDR, gPCShareAddressIsNetBIOS);
+    diaSetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_TYPE, overlay_active ? NET_ADDRESS_TAILSCALE : ps2_ip_use_dhcp);
+    diaSetEnabled(diaNetConfig, NETCFG_PS2_IP_ADDR_TYPE, !overlay_active);
+    int initialShareAddressType = overlay_active && gPCShareAddressType == SMB_ADDRESS_NETBIOS ? SMB_ADDRESS_IP : gPCShareAddressType;
+    diaSetInt(diaNetConfig, NETCFG_SHARE_ADDR_TYPE, initialShareAddressType);
     diaSetString(diaNetConfig, NETCFG_SHARE_NB_ADDR, gPCShareNBAddress);
+    strcpy(hostname, gPCShareHostname);
+
+    netAddressDisplayType = -1;
+    for (i = 0; i < NET_ADDRESS_FIELD_COUNT; i++)
+        memcpy(netAddressFields[i].draft, netAddressFields[i].settings, sizeof(netAddressFields[i].draft));
 
     for (i = 0; i < 4; ++i) {
-        diaSetEnabled(diaNetConfig, NETCFG_PS2_IP_ADDR_0 + i, !ps2_ip_use_dhcp);
-        diaSetEnabled(diaNetConfig, NETCFG_PS2_NETMASK_0 + i, !ps2_ip_use_dhcp);
-        diaSetEnabled(diaNetConfig, NETCFG_PS2_GATEWAY_0 + i, !ps2_ip_use_dhcp);
-        diaSetEnabled(diaNetConfig, NETCFG_PS2_DNS_0 + i, !ps2_ip_use_dhcp);
+        diaSetEnabled(diaNetConfig, NETCFG_PS2_IP_ADDR_0 + i, !overlay_active && !ps2_ip_use_dhcp);
+        diaSetEnabled(diaNetConfig, NETCFG_PS2_NETMASK_0 + i, !overlay_active && !ps2_ip_use_dhcp);
+        diaSetEnabled(diaNetConfig, NETCFG_PS2_GATEWAY_0 + i, !overlay_active && !ps2_ip_use_dhcp);
+        diaSetEnabled(diaNetConfig, NETCFG_PS2_DNS_0 + i, !overlay_active && !ps2_ip_use_dhcp);
 
-        diaSetVisible(diaNetConfig, NETCFG_SHARE_IP_ADDR_0 + i, !gPCShareAddressIsNetBIOS);
-        diaSetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_0 + i, ps2_ip[i]);
-        diaSetInt(diaNetConfig, NETCFG_PS2_NETMASK_0 + i, ps2_netmask[i]);
-        diaSetInt(diaNetConfig, NETCFG_PS2_GATEWAY_0 + i, ps2_gateway[i]);
-        diaSetInt(diaNetConfig, NETCFG_PS2_DNS_0 + i, ps2_dns[i]);
+        if (overlay_active) {
+            diaSetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_0 + i, overlay[i]);
+            diaSetInt(diaNetConfig, NETCFG_PS2_NETMASK_0 + i, overlay_mask[i]);
+            diaSetInt(diaNetConfig, NETCFG_PS2_GATEWAY_0 + i, 0);
+            diaSetInt(diaNetConfig, NETCFG_PS2_DNS_0 + i, 0);
+        }
         diaSetInt(diaNetConfig, NETCFG_SHARE_IP_ADDR_0 + i, pc_ip[i]);
     }
-
-    for (i = 0; i < 3; ++i)
-        diaSetVisible(diaNetConfig, NETCFG_SHARE_IP_ADDR_DOT_0 + i, !gPCShareAddressIsNetBIOS);
+    if (!overlay_active)
+        showNetAddressFields(ps2_ip_use_dhcp);
 
     diaSetInt(diaNetConfig, NETCFG_SHARE_PORT, gPCPort);
     diaSetString(diaNetConfig, NETCFG_SHARE_NAME, gPCShareName);
@@ -813,43 +1044,81 @@ void guiShowNetConfig(void)
     diaSetString(diaNetConfig, NETCFG_SHARE_PASSWORD, gPCPassword);
     diaSetInt(diaNetConfig, NETCFG_ETHOPMODE, gETHOpMode);
 
-    // Update the spacer item between the OK and reconnect buttons (See dialogs.c).
-    if (gNetworkStartup == 0) {
-        diaSetLabel(diaNetConfig, NETCFG_OK, _l(_STR_OK));
-        diaSetVisible(diaNetConfig, NETCFG_RECONNECT, 1);
-    } else if (gNetworkStartup >= ERROR_ETH_SMB_CONN) {
-        diaSetLabel(diaNetConfig, NETCFG_OK, _l(_STR_RECONNECT));
-        diaSetVisible(diaNetConfig, NETCFG_RECONNECT, 0);
-    } else {
-        diaSetLabel(diaNetConfig, NETCFG_OK, _l(_STR_OK));
-        diaSetVisible(diaNetConfig, NETCFG_RECONNECT, 0);
+    const struct UIDialogShortcut renew = {
+        .enum_id = NETCFG_PS2_IP_ADDR_TYPE,
+        .enum_value = NET_ADDRESS_DHCP,
+        .prompt_id = NETCFG_DHCP_PROMPT,
+        .button = KEY_CROSS,
+        .result = NETCFG_RENEW_DHCP,
+    };
+    int selected = -1;
+    int result;
+    netConfigUpdater(1);
+    for (;;) {
+        // Keep the address row short. The keyboard edits the complete hostname.
+        const char *ellipsis = strlen(hostname) < sizeof(hostnameLabel) ? "" : "...";
+        int visibleLength = sizeof(hostnameLabel) - strlen(ellipsis) - 1;
+        snprintf(hostnameLabel, sizeof(hostnameLabel), "%.*s%s", visibleLength, hostname, ellipsis);
+        diaSetLabel(diaNetConfig, NETCFG_SHARE_HOSTNAME, hostnameLabel);
+        result = diaExecuteDialogWithShortcut(diaNetConfig, selected, 1, &netConfigUpdater, &renew);
+        if (result == NETCFG_RENEW_DHCP) {
+            guiRenewDhcp();
+            selected = NETCFG_PS2_IP_ADDR_TYPE;
+        } else if (result == NETCFG_SHARE_HOSTNAME) {
+            guiShowKeyboard(hostname, sizeof(hostname));
+            selected = NETCFG_SHARE_HOSTNAME;
+        } else {
+            break;
+        }
     }
-
-    int result = diaExecuteDialog(diaNetConfig, -1, 1, &netConfigUpdater);
     if (result) {
         // Store values
-        diaGetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_TYPE, &ps2_ip_use_dhcp);
-        diaGetInt(diaNetConfig, NETCFG_SHARE_ADDR_TYPE, &gPCShareAddressIsNetBIOS);
+        if (!overlay_active)
+            diaGetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_TYPE, &ps2_ip_use_dhcp);
+        int shareAddressType;
+        diaGetInt(diaNetConfig, NETCFG_SHARE_ADDR_TYPE, &shareAddressType);
+        if (result != NETCFG_TAILSCALE || shareAddressType != initialShareAddressType)
+            gPCShareAddressType = shareAddressType;
+        strcpy(gPCShareHostname, hostname);
         diaGetString(diaNetConfig, NETCFG_SHARE_NB_ADDR, gPCShareNBAddress, sizeof(gPCShareNBAddress));
+        gPCShareNBAddress[sizeof(gPCShareNBAddress) - 1] = '\0';
 
-        for (i = 0; i < 4; ++i) {
-            diaGetInt(diaNetConfig, NETCFG_PS2_IP_ADDR_0 + i, &ps2_ip[i]);
-            diaGetInt(diaNetConfig, NETCFG_PS2_NETMASK_0 + i, &ps2_netmask[i]);
-            diaGetInt(diaNetConfig, NETCFG_PS2_GATEWAY_0 + i, &ps2_gateway[i]);
-            diaGetInt(diaNetConfig, NETCFG_PS2_DNS_0 + i, &ps2_dns[i]);
-            diaGetInt(diaNetConfig, NETCFG_SHARE_IP_ADDR_0 + i, &pc_ip[i]);
+        if (!overlay_active) {
+            if (netAddressDisplayType == NET_ADDRESS_STATIC)
+                readStaticAddressDraft();
+            for (i = 0; i < NET_ADDRESS_FIELD_COUNT; i++)
+                memcpy(netAddressFields[i].settings, netAddressFields[i].draft, sizeof(netAddressFields[i].draft));
         }
-        diaGetInt(diaNetConfig, NETCFG_ETHOPMODE, &gETHOpMode);
+        for (i = 0; i < 4; ++i)
+            diaGetInt(diaNetConfig, NETCFG_SHARE_IP_ADDR_0 + i, &pc_ip[i]);
+        if (!overlay_active)
+            diaGetInt(diaNetConfig, NETCFG_ETHOPMODE, &gETHOpMode);
 
         diaGetInt(diaNetConfig, NETCFG_SHARE_PORT, &gPCPort);
         diaGetString(diaNetConfig, NETCFG_SHARE_NAME, gPCShareName, sizeof(gPCShareName));
         diaGetString(diaNetConfig, NETCFG_SHARE_USERNAME, gPCUserName, sizeof(gPCUserName));
         diaGetString(diaNetConfig, NETCFG_SHARE_PASSWORD, gPCPassword, sizeof(gPCPassword));
 
-        if (result == NETCFG_RECONNECT && gNetworkStartup < ERROR_ETH_SMB_CONN)
-            gNetworkStartup = ERROR_ETH_SMB_LOGON;
-
-        applyConfig(-1, -1, 0);
+#ifdef TAILSCALE
+        if (result == NETCFG_TAILSCALE) {
+            bool changed;
+            if (overlay_active) {
+                tailscaleDisconnect();
+                changed = true;
+            } else {
+                changed = guiTailscaleConnect();
+            }
+            if (changed) {
+                tailscale_changed = true;
+                ethInvalidateSMB();
+            }
+            goto reload_tailscale_settings;
+        }
+#endif
+        if (result == NETCFG_RECONNECT)
+            oplReconnectSMB();
+        else
+            applyConfig(-1, -1, overlay_active || tailscale_changed);
     }
 }
 

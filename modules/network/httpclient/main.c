@@ -34,6 +34,15 @@ static void *SifRpc_handler(int fno, void *buffer, int nbytes)
         case HTTP_CLIENT_CMD_CONN_CLOSE:
             HttpCloseConnection(((struct HttpClientConnCloseArgs *)buffer)->socket);
             break;
+        case HTTP_CLIENT_CMD_RESOLVE_IPV4: {
+            struct HttpClientResolveResult *reply = (void *)SifServerTxBuffer;
+            reply->result = -EINVAL;
+            if (nbytes == HTTP_CLIENT_DNS_NAME_MAX) {
+                ((char *)buffer)[HTTP_CLIENT_DNS_NAME_MAX - 1] = '\0';
+                reply->result = HttpResolveIPv4(buffer, reply->address);
+            }
+            break;
+        }
         case HTTP_CLIENT_CMD_SEND_GET_REQ:
             if (((struct HttpClientSendGetArgs *)buffer)->out_len > sizeof(DmaBuffer)) {
                 printf("HttpClient: truncating output.\n");

@@ -99,6 +99,9 @@ void rmDrawOverlayPixmap(GSTEXTURE *overlay, int x, int y, short aligned, int w,
 /** Queues a opaque rectangle to be rendered */
 void rmDrawRect(int x, int y, int w, int h, u64 color);
 
+/** Scales both corners so adjacent rectangles can share an edge. */
+void rmDrawRectEdges(int left, int top, int right, int bottom, u64 color);
+
 /** Queues a single color line to be rendered */
 void rmDrawLine(int x1, int y1, int x2, int y2, u64 color);
 

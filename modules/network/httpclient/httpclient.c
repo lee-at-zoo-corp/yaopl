@@ -199,20 +199,14 @@ static int HttpGetResponse(s32 socket, s8 *mode, char *buffer, u16 *length)
     return result;
 }
 
-static int ResolveHostname(char *hostname, struct in_addr *ip)
+int HttpResolveIPv4(const char *hostname, u8 address[4])
 {
-    struct hostent *HostEntry;
-    struct in_addr **addr_list;
-
-    if ((HostEntry = gethostbyname(hostname)) == NULL)
-        return 1;
-
-    for (addr_list = (struct in_addr **)HostEntry->h_addr_list; addr_list != NULL; addr_list++) {
-        ip->s_addr = (*addr_list)->s_addr;
-        return 0;
-    }
-
-    return 1;
+    const struct hostent *host = gethostbyname(hostname);
+    if (!host || host->h_addrtype != AF_INET || host->h_length != sizeof(struct in_addr) ||
+        !host->h_addr_list || !host->h_addr_list[0])
+        return -ENXIO;
+    memcpy(address, host->h_addr_list[0], sizeof(struct in_addr));
+    return 0;
 }
 
 int HttpEstabConnection(char *server, u16 port)
@@ -220,7 +214,7 @@ int HttpEstabConnection(char *server, u16 port)
     struct in_addr ip;
     int result;
 
-    if (ResolveHostname(server, &ip) == 0) {
+    if (HttpResolveIPv4(server, (u8 *)&ip.s_addr) == 0) {
         result = EstablishConnection(&ip, port);
     } else {
         result = -ENXIO;

@@ -115,7 +115,7 @@ get_socket(int s)
 {
     struct lwip_socket *sock;
 
-    if ((s < 0) || (s > NUM_SOCKETS)) {
+    if ((s < 0) || (s >= NUM_SOCKETS)) {
         LWIP_DEBUGF(SOCKETS_DEBUG, ("get_socket(%d): invalid\n", s));
         set_errno(EBADF);
         return NULL;
@@ -159,6 +159,15 @@ alloc_socket(struct netconn *newconn)
     }
     sys_sem_signal(socksem);
     return -1;
+}
+
+// DERP streams need to poll a connected socket without blocking the tunnel worker.
+int lwip_socket_ready(int s, int writing)
+{
+    struct lwip_socket *sock = get_socket(s);
+    if (sock == NULL || sock->conn->err < ERR_MEM)
+        return -1;
+    return writing ? sock->sendevent != 0 : sock->lastdata != NULL || sock->rcvevent > 0;
 }
 
 int lwip_accept(int s, struct sockaddr *addr, socklen_t *addrlen)

@@ -525,6 +525,13 @@ err_t tcp_connect(struct tcp_pcb *pcb, struct ip_addr *ipaddr, u16_t port,
     pcb->rcv_wnd = TCP_WND;
     pcb->snd_wnd = TCP_WND;
     pcb->mss = TCP_MSS;
+    struct netif *route = ip_route(ipaddr);
+    const unsigned int header_bytes = IP_HLEN + TCP_HLEN;
+    if (route != NULL && route->mtu > header_bytes) {
+        const unsigned int route_mss = route->mtu - header_bytes;
+        if (route_mss < pcb->mss)
+            pcb->mss = route_mss;
+    }
     pcb->cwnd = 1;
     pcb->ssthresh = pcb->mss * 10;
     pcb->state = SYN_SENT;

@@ -747,3 +747,10 @@ gui_strings:
 - comment: Shown instead of the VMC settings of a game on a UDPBD server that drops what is written (udpbd-vexfat).
   label: UDPBD_READ_ONLY_VMC
   string: This UDPBD server is read-only, so no VMC can be used on it; the game saves to the real memory card.
+
+- label: RENEW_DHCP
+  string: Renew
+- label: USE_CHANGES
+  string: Use changes
+- label: ADDR_TYPE_HOSTNAME
+  string: Hostname

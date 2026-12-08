@@ -132,6 +132,8 @@ enum CONFIG_INDEX {
 #define CONFIG_NET_SMB_NB_ADDR        "smb_share_nb_addr"
 #define CONFIG_NET_SMB_IP_ADDR        "smb_ip"
 #define CONFIG_NET_SMB_NBNS           "smb_share_use_nbns"
+#define CONFIG_NET_SMB_ADDR_TYPE      "smb_share_address_type"
+#define CONFIG_NET_SMB_HOSTNAME       "smb_share_hostname"
 #define CONFIG_NET_SMB_SHARE          "smb_share"
 #define CONFIG_NET_SMB_USER           "smb_user"
 #define CONFIG_NET_SMB_PASSW          "smb_pass"

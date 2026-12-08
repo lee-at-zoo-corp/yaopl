@@ -90,7 +90,7 @@ int lwip_listen(int s, int backlog);
 #define I_lwip_listen DECLARE_IMPORT(8, lwip_listen)
 int lwip_recv(int s, void *mem, int len, unsigned int flags);
 #define I_lwip_recv DECLARE_IMPORT(9, lwip_recv)
-int lwip_recvfrom(int s, void *mem, int len, unsigned int flags,
+int lwip_recvfrom(int s, void *header, int index, void *payload, int length, unsigned int flags,
                   struct sockaddr *from, socklen_t *fromlen);
 #define I_lwip_recvfrom DECLARE_IMPORT(10, lwip_recvfrom)
 int lwip_send(int s, void *dataptr, int size, unsigned int flags);
@@ -103,6 +103,8 @@ int lwip_socket(int domain, int type, int protocol);
 int lwip_select(int maxfdp1, fd_set *readset, fd_set *writeset, fd_set *exceptset,
                 struct timeval *timeout);
 #define I_lwip_select DECLARE_IMPORT(14, lwip_select)
+int lwip_socket_ready(int s, int writing);
+#define I_lwip_socket_ready DECLARE_IMPORT(42, lwip_socket_ready)
 int lwip_ioctl(int s, long cmd, void *argp);
 #define I_lwip_ioctl DECLARE_IMPORT(15, lwip_ioctl)
 int lwip_getpeername(int s, struct sockaddr *name, socklen_t *namelen);

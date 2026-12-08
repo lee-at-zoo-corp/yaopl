@@ -8,6 +8,7 @@
 */
 
 #include <iopcontrol.h>
+#include <timer.h>
 
 #include "ee_core.h"
 #include "iopmgr.h"
@@ -16,10 +17,66 @@
 #include "util.h"
 #include "syshook.h"
 #include "coreconfig.h"
+#include "../../include/sif_dma.h"
 
 extern int _iop_reboot_count;
 static int imgdrv_offset_ioprpimg = 0;
 static int imgdrv_offset_ioprpsiz = 0;
+
+// cpu_ticks() reads COP0 Count, which advances once per EE CPU cycle.
+#define EE_COUNT_TICKS_PER_SECOND (2u * kBUSCLK)
+#define TAILSCALE_RPC_BIND_TIMEOUT_SECONDS 1u
+#define TAILSCALE_TUNNEL_TIMEOUT_SECONDS   24u
+
+static int startTailscale(const TailscalePeer *peer, u64 handoff_clock)
+{
+    static SifRpcClientData_t client __attribute__((aligned(64)));
+    static TailscalePeer input __attribute__((aligned(64)));
+    static s32 result __attribute__((aligned(64)));
+    memset(&client, 0, sizeof(client));
+    input = *peer;
+    u64 now = GetTimerSystemTime();
+    if (now > handoff_clock)
+        input.unix_time += (now - handoff_clock) / kBUSCLK;
+    // A game can reset the IOP more than once while keeping the same EE config.
+    static u32 reset_serial;
+    reset_serial++;
+    for (unsigned int i = 0; i < sizeof(reset_serial); i++)
+        input.random_seed[i] ^= reset_serial >> (i * 8);
+
+    if (LoadOPLModule(OPL_MODULE_ID_TAILSCALE, 0, 0, NULL) < 0)
+        return 0;
+    u32 start = cpu_ticks();
+    do {
+        if (SifBindRpc(&client, TAILSCALE_RPC_ID, 0) >= 0 && client.server != NULL)
+            break;
+        nopdelay();
+    } while ((u32)(cpu_ticks() - start) < EE_COUNT_TICKS_PER_SECOND * TAILSCALE_RPC_BIND_TIMEOUT_SECONDS);
+    if (client.server == NULL ||
+        SifCallRpc(&client, TAILSCALE_RPC_START, 0, &input, sizeof(input), &result, sizeof(result), NULL, NULL) < 0 ||
+        result != 0) {
+        memset(&input, 0, sizeof(input));
+        return 0;
+    }
+    memset(&input, 0, sizeof(input));
+
+    u32 previous = cpu_ticks();
+    u64 elapsed_ticks = 0;
+    const u64 tunnel_timeout_ticks = (u64)EE_COUNT_TICKS_PER_SECOND * TAILSCALE_TUNNEL_TIMEOUT_SECONDS;
+    do {
+        if (SifCallRpc(&client, TAILSCALE_RPC_STATUS, 0, NULL, 0, &result, sizeof(result), NULL, NULL) < 0)
+            return 0;
+        if (result > 0)
+            return 1;
+        nopdelay();
+
+        // Count wraps about every 14.6 seconds. Each poll adds a wrap-safe delta.
+        u32 current = cpu_ticks();
+        elapsed_ticks += (u32)(current - previous);
+        previous = current;
+    } while (elapsed_ticks < tunnel_timeout_ticks);
+    return 0;
+}
 
 static void ResetIopSpecial(const char *args, unsigned int arglen)
 {
@@ -44,7 +101,7 @@ static void ResetIopSpecial(const char *args, unsigned int arglen)
     GetOPLModInfo(OPL_MODULE_ID_IOPRP, &IOPRP_img, &size_IOPRP_img);
     GetOPLModInfo(OPL_MODULE_ID_IMGDRV, &imgdrv_irx, &size_imgdrv_irx);
 
-    length_rounded = (size_IOPRP_img + 0xF) & ~0xF;
+    length_rounded = SIF_DMA_ROUND_UP(size_IOPRP_img);
     pIOP_buffer = SifAllocIopHeap(length_rounded);
 
     CopyToIop(IOPRP_img, length_rounded, pIOP_buffer);
@@ -96,6 +153,11 @@ static void ResetIopSpecial(const char *args, unsigned int arglen)
     sbv_patch_enable_lmb();
 
     DPRINTF("Loading extra IOP modules...\n");
+    void *unpack;
+    unsigned int unpack_size;
+    if (GetOPLModInfo(OPL_MODULE_ID_UNPACK, &unpack, &unpack_size) == 0)
+        LoadMemModule(0, unpack, unpack_size, 0, NULL);
+
 
 #ifdef __LOAD_DEBUG_MODULES
 #if !defined(TTY_PPC)
@@ -134,7 +196,8 @@ static void ResetIopSpecial(const char *args, unsigned int arglen)
             LoadOPLModule(OPL_MODULE_ID_SMSTCPIP, 0, 0, NULL);
             LoadOPLModule(OPL_MODULE_ID_SMAP, 0, g_ipconfig_len, g_ipconfig);
 #endif
-            LoadOPLModule(OPL_MODULE_ID_SMBINIT, 0, 0, NULL);
+            if (!config->useTailscale || startTailscale(&config->tailscalePeer, config->tailscaleClock))
+                LoadOPLModule(OPL_MODULE_ID_SMBINIT, 0, 0, NULL);
             break;
         case HDD_MODE:
             break;

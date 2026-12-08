@@ -7,6 +7,7 @@ void HttpDeinit(void);
 
 int HttpEstabConnection(char *server, u16 port);
 void HttpCloseConnection(s32 HttpSocket);
+int HttpResolveIPv4(const char *hostname, u8 address[4]);
 
 /*  mtime[0] = Years since year 2000
     mtime[1] = Month, 0-11
@@ -21,11 +22,21 @@ int HttpSendGetRequest(s32 HttpSocket, const char *UserAgent, const char *host, 
 #define HTTP_CLIENT_SERVER_NAME_MAX 30
 #define HTTP_CLIENT_USER_AGENT_MAX  16
 #define HTTP_CLIENT_URI_MAX         128
+// The largest DNS name, including a trailing dot and the null terminator,
+// fits in this SIF RPC buffer.
+#define HTTP_CLIENT_DNS_NAME_MAX    256
 
 enum HTTP_CLIENT_CMD {
     HTTP_CLIENT_CMD_CONN_ESTAB,
     HTTP_CLIENT_CMD_CONN_CLOSE,
     HTTP_CLIENT_CMD_SEND_GET_REQ,
+    HTTP_CLIENT_CMD_RESOLVE_IPV4,
+};
+
+struct HttpClientResolveResult
+{
+    s32 result;
+    u8 address[4];
 };
 
 struct HttpClientConnEstabArgs

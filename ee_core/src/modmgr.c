@@ -13,6 +13,13 @@
 #include "util.h"
 #include "coreconfig.h"
 
+#include "../../include/sif_dma.h"
+#include "../../modules/network/tailscale/unpack/unpack.h"
+
+#define MAX_UNPACKED_IRX_BYTES (256u * 1024u)
+
+_Static_assert(sizeof(PackedIrxHeader) == SIF_DMA_ALIGNMENT, "The packed IRX header must keep its payload DMA-aligned");
+
 static SifRpcClientData_t _lf_cd;
 static int _lf_init = 0;
 
@@ -74,39 +81,67 @@ int LoadModule(const char *path, int arg_len, const char *args)
     return arg.p.result;
 }
 
-/*----------------------------------------------------------------------------------------*/
-/* Load an irx module from path without waiting.                                          */
-/*----------------------------------------------------------------------------------------*/
+static void copy_to_iop(void *iopmem, const void *source, unsigned int size)
+{
+    SifDmaTransfer_t transfer = {.src = (void *)source, .dest = iopmem, .size = size, .attr = 0};
+    int id;
+    do {
+        id = SifSetDma(&transfer, 1);
+    } while (!id);
+    while (SifDmaStat(id) >= 0)
+        ;
+}
+
+static int unpack_to_iop(void *iopmem, unsigned int allocation, const void *source, unsigned int size)
+{
+    SifRpcClientData_t client __attribute__((aligned(64))) = {0};
+    PackedIrx args __attribute__((aligned(64)));
+    int status __attribute__((aligned(64)));
+    for (unsigned int i = 0; i < 256; i++) {
+        if (SifBindRpc(&client, OPL_UNPACK_RPC, 0) >= 0 && client.server != NULL)
+            break;
+        nopdelay();
+    }
+    if (client.server == NULL)
+        return -1;
+
+    void *packed = SifAllocIopHeap(SIF_DMA_ROUND_UP(size));
+    if (packed == NULL)
+        return -1;
+    copy_to_iop(packed, source, size);
+    args = (PackedIrx){(u32)packed, size, (u32)iopmem, allocation};
+    int result = SifCallRpc(&client, 1, 0, &args, sizeof(args), &status, sizeof(status), NULL, NULL);
+    SifFreeIopHeap(packed);
+    return result < 0 ? result : status;
+}
+
 int LoadMemModule(int mode, void *modptr, unsigned int modsize, int arg_len, const char *args)
 {
-    SifDmaTransfer_t sifdma;
-    void *iopmem;
-    int dma_id;
-
     if (LoadFileInit() < 0)
         return -SCE_EBINDMISS;
 
-    /* Round the size up to the nearest 16 bytes. */
-    // modsize = (modsize + 15) & -16;
+    const PackedIrxHeader *header = modptr;
+    const bool has_payload = modsize > sizeof(*header);
+    const bool dma_aligned = (uintptr_t)modptr % SIF_DMA_ALIGNMENT == 0;
+    const bool packed = has_payload && dma_aligned && header->magic == OPL_PACKED_IRX_MAGIC;
+    const unsigned int allocation = packed ? header->unpacked_size : modsize;
+    if (packed && (allocation == 0 || allocation > MAX_UNPACKED_IRX_BYTES))
+        return -SCE_ELOADMISS;
 
-    iopmem = SifAllocIopHeap(modsize);
+    void *iopmem = SifAllocIopHeap(SIF_DMA_ROUND_UP(allocation));
     if (iopmem == NULL)
         return -E_IOP_NO_MEMORY;
 
-    sifdma.src = modptr;
-    sifdma.dest = iopmem;
-    sifdma.size = modsize;
-    sifdma.attr = 0;
-
-    // All IOP modules should have already been written back to RAM by the FlushCache() calls within the GUI and the CRT.
-    // SifWriteBackDCache(modptr, modsize);
-
-    do {
-        dma_id = SifSetDma(&sifdma, 1);
-    } while (!dma_id);
-
-    while (SifDmaStat(dma_id) >= 0) {
-        ;
+    if (packed) {
+        const void *payload = header + 1;
+        const unsigned int payload_size = modsize - sizeof(*header);
+        if (unpack_to_iop(iopmem, allocation, payload, payload_size) != 0) {
+            SifFreeIopHeap(iopmem);
+            return -SCE_ELOADMISS;
+        }
+    } else {
+        // The GUI and CRT have already written the original module bytes back.
+        copy_to_iop(iopmem, modptr, modsize);
     }
 
     struct _lf_module_buffer_load_arg arg;

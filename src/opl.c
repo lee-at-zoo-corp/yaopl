@@ -121,7 +121,8 @@ int ps2_netmask[4];
 int ps2_gateway[4];
 int ps2_dns[4];
 int gETHOpMode; // See ETH_OP_MODES.
-int gPCShareAddressIsNetBIOS;
+int gPCShareAddressType;
+char gPCShareHostname[SMB_HOSTNAME_SIZE];
 int pc_ip[4];
 int gPCPort;
 char gPCShareNBAddress[17];
@@ -403,6 +404,15 @@ static void clearMenuGameList(opl_io_module_t *mdl)
     }
 }
 
+static void attachListSupport(opl_io_module_t *mod, item_list_t *support)
+{
+    if (!mod->support) {
+        mod->support = support;
+        support->owner = mod;
+        initMenuForListSupport(mod);
+    }
+}
+
 void initSupport(item_list_t *itemList, int mode, int force_reinit)
 {
     opl_io_module_t *mod = &list_support[mode];
@@ -421,11 +431,7 @@ void initSupport(item_list_t *itemList, int mode, int force_reinit)
         startMode = gMMCEStartMode;
 
     if (startMode) {
-        if (!mod->support) {
-            mod->support = itemList;
-            mod->support->owner = mod;
-            initMenuForListSupport(mod);
-        }
+        attachListSupport(mod, itemList);
 
         if (((force_reinit) && (mod->support->enabled)) || (startMode == START_MODE_AUTO && !mod->support->enabled)) {
             mod->support->itemInit(mod->support);
@@ -437,6 +443,15 @@ void initSupport(item_list_t *itemList, int mode, int force_reinit)
         // If the module has a valid menu instance try to refresh the visibility state.
         mod->menuItem.visible = 0;
     }
+}
+
+void oplReconnectSMB(void)
+{
+    item_list_t *support = ethGetObject(0);
+    opl_io_module_t *mod = &list_support[ETH_MODE];
+    attachListSupport(mod, support);
+    mod->menuItem.visible = 1;
+    itemInitSupport(support);
 }
 
 static void initAllSupport(int force_reinit)
@@ -1102,7 +1117,14 @@ static void _loadConfig()
             configGetInt(configNet, CONFIG_NET_ETH_LINKM, &gETHOpMode);
 
             configGetInt(configNet, CONFIG_NET_PS2_DHCP, &ps2_ip_use_dhcp);
-            configGetInt(configNet, CONFIG_NET_SMB_NBNS, &gPCShareAddressIsNetBIOS);
+            int addressType;
+            if (configGetInt(configNet, CONFIG_NET_SMB_ADDR_TYPE, &addressType) &&
+                addressType >= SMB_ADDRESS_IP && addressType <= SMB_ADDRESS_NETBIOS) {
+                gPCShareAddressType = addressType;
+            } else if (configGetInt(configNet, CONFIG_NET_SMB_NBNS, &addressType)) {
+                gPCShareAddressType = addressType ? SMB_ADDRESS_NETBIOS : SMB_ADDRESS_IP;
+            }
+            configGetStrCopy(configNet, CONFIG_NET_SMB_HOSTNAME, gPCShareHostname, sizeof(gPCShareHostname));
             configGetStrCopy(configNet, CONFIG_NET_SMB_NB_ADDR, gPCShareNBAddress, sizeof(gPCShareNBAddress));
 
             if (configGetStr(configNet, CONFIG_NET_SMB_IP_ADDR, &temp))
@@ -1296,7 +1318,9 @@ static void _saveConfig()
 
         configSetInt(configNet, CONFIG_NET_ETH_LINKM, gETHOpMode);
         configSetInt(configNet, CONFIG_NET_PS2_DHCP, ps2_ip_use_dhcp);
-        configSetInt(configNet, CONFIG_NET_SMB_NBNS, gPCShareAddressIsNetBIOS);
+        configSetInt(configNet, CONFIG_NET_SMB_ADDR_TYPE, gPCShareAddressType);
+        configSetInt(configNet, CONFIG_NET_SMB_NBNS, gPCShareAddressType == SMB_ADDRESS_NETBIOS);
+        configSetStr(configNet, CONFIG_NET_SMB_HOSTNAME, gPCShareHostname);
         configSetStr(configNet, CONFIG_NET_SMB_NB_ADDR, gPCShareNBAddress);
         snprintf(temp, sizeof(temp), "%d.%d.%d.%d", pc_ip[0], pc_ip[1], pc_ip[2], pc_ip[3]);
         configSetStr(configNet, CONFIG_NET_SMB_IP_ADDR, temp);
@@ -1848,7 +1872,8 @@ static void setDefaults(void)
 
     ps2_ip_use_dhcp = 1;
     gETHOpMode = ETH_OP_MODE_AUTO;
-    gPCShareAddressIsNetBIOS = 1;
+    gPCShareAddressType = SMB_ADDRESS_NETBIOS;
+    gPCShareHostname[0] = '\0';
     gPCShareNBAddress[0] = '\0';
     ps2_ip[0] = 192;
     ps2_ip[1] = 168;

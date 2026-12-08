@@ -35,6 +35,7 @@ IGS ?= $(EXTRA_FEATURES)
 
 #Enables/disables pad emulator
 PADEMU ?= 1
+TAILSCALE ?= 1
 
 #A/B build for the console: MMCE games keep the game's own SIO2MAN instead of the SDK sio2man (see CONTRIBUTING.md)
 MMCE_NO_SDK_SIO2MAN ?= 0
@@ -242,6 +243,18 @@ EE_CFLAGS += -fsingle-precision-constant -DOPL_VERSION=\"$(OPL_VERSION)\"
 EE_CFLAGS += -Wno-format-truncation -Wno-stringop-truncation
 # Generate .d files to track header file dependencies of each object file
 EE_CFLAGS += -MMD -MP
+ifeq ($(TAILSCALE),1)
+TS_DIR = modules/network/tailscale
+TS_TLS_LIB = $(TS_DIR)/bearssl/build-iop/libbearssl.a
+TS_WG = $(TS_DIR)/microlink/components/microlink/components/wireguard_lwip/src
+TS_REF = $(TS_WG)/crypto/refc
+EE_CFLAGS += -DTAILSCALE
+EE_INCS += -I$(TS_WG) -I$(TS_REF) -I$(TS_DIR)/cjson -I$(TS_DIR)/qrcode/c -I$(TS_DIR)
+FRONTEND_OBJS += tailscale.o ts_button_capture.o ts_noise.o ts_control.o ts_login_qr.o ts_crypto.o \
+                 ts_blake2s.o ts_x25519.o ts_chacha20.o ts_chacha20poly1305.o ts_poly1305-donna.o ts_cjson.o ts_qrcode.o
+IOP_OBJS += tailscale_menu.o tailscale_ingame.o tailscale_unpack.o tailscale_smstcpip.o tailscale_smbinit.o
+endif
+
 EE_OBJS += $(FRONTEND_OBJS) $(GFX_OBJS) $(AUDIO_OBJS) $(MISC_OBJS) $(EECORE_OBJS) $(IOP_OBJS)
 EE_OBJS := $(EE_OBJS:%=$(EE_OBJS_DIR)%)
 EE_DEPS = $($(filter %.o,$(EE_OBJS)):%.o=%.d)
@@ -360,6 +373,11 @@ clean:	download_lwNBD
 	$(MAKE) -C modules/pademu USE_USB=1 clean
 	echo " -usbd_mini"
 	$(MAKE) -C modules/usb/usbd_mini clean
+ifeq ($(TAILSCALE),1)
+	$(MAKE) -C modules/network/tailscale/iop clean
+	$(MAKE) -C modules/network/tailscale/iop TAILSCALE_LEGACY_IP=1 clean
+	$(MAKE) -C modules/network/tailscale/unpack clean
+endif
 	echo " -mmce modules"
 	test ! -d modules/mmce/mmceman/mmceman || $(MAKE) -C modules/mmce/mmceman clean
 	echo " -udpbd modules"
@@ -417,7 +435,7 @@ $(EE_VPKD).ZIP: $(EE_VPKD).ELF CREDITS LICENSE
 	zip -r $@ $^
 	echo "Package Complete: $@"
 
-ee_core/ee_core.elf: ee_core
+ee_core/ee_core.elf: ee_core ee_core/Makefile ee_core/linkfile ee_core/src/modmgr.c ee_core/src/iopmgr.c ee_core/include/coreconfig.h ee_core/include/modules.h include/sif_dma.h modules/network/tailscale/peer.h modules/network/tailscale/unpack/unpack.h
 	echo "-EE core"
 	$(MAKE) $(IGS_FLAGS) $(PADEMU_FLAGS) $(EECORE_EXTRA_FLAGS) -C $<
 
@@ -678,8 +696,9 @@ $(EE_ASM_DIR)smsutils.c: modules/network/SMSUTILS/SMSUTILS.irx | $(EE_ASM_DIR)
 $(EE_ASM_DIR)ps2ip.c: $(PS2SDK)/iop/irx/ps2ip-nm.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/network/SMSTCPIP/SMSTCPIP.irx: modules/network/SMSTCPIP
-	$(MAKE) $(SMSTCPIP_INGAME_CFLAGS) -C $< rebuild
+modules/network/SMSTCPIP/SMSTCPIP.irx: modules/network/SMSTCPIP modules/network/SMSTCPIP/tcp.c modules/network/SMSTCPIP/tcp_in.c modules/network/SMSTCPIP/sockets.c modules/network/SMSTCPIP/exports.tab
+	$(MAKE) $(SMSTCPIP_INGAME_CFLAGS) -C $< clean
+	$(MAKE) $(SMSTCPIP_INGAME_CFLAGS) -C $< all
 
 $(EE_ASM_DIR)ingame_smstcpip.c: modules/network/SMSTCPIP/SMSTCPIP.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
@@ -768,7 +787,7 @@ modules/network/nbns/nbns.irx: modules/network/nbns
 $(EE_ASM_DIR)nbns-iop.c: modules/network/nbns/nbns.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ nbns_irx
 
-modules/network/httpclient/httpclient.irx: modules/network/httpclient
+modules/network/httpclient/httpclient.irx: modules/network/httpclient modules/network/httpclient/main.c modules/network/httpclient/httpclient.c modules/network/common/httpclient.h
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)httpclient-iop.c: modules/network/httpclient/httpclient.irx | $(EE_ASM_DIR)
@@ -927,3 +946,71 @@ include $(PS2SDK)/samples/Makefile.eeglobal
 endif
 
 -include $(EE_DEPS)
+
+
+ifeq ($(TAILSCALE),1)
+.PHONY: download_tailscale
+download_tailscale:
+	$(TS_DIR)/fetch_microlink.sh
+	$(TS_DIR)/fetch_enrollment.sh
+	$(TS_DIR)/fetch_derp.sh
+
+$(EE_OBJS_DIR)tailscale.o $(EE_OBJS_DIR)gui.o: | download_tailscale
+
+$(EE_OBJS_DIR)ts_button_capture.o: $(TS_DIR)/button_capture.c | download_tailscale $(EE_OBJS_DIR)
+	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) -c $< -o $@
+
+$(EE_OBJS_DIR)ts_noise.o: $(TS_DIR)/noise.c | download_tailscale $(EE_OBJS_DIR)
+	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) -c $< -o $@
+
+$(EE_OBJS_DIR)ts_control.o: $(TS_DIR)/control.c | download_tailscale $(EE_OBJS_DIR)
+	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) -c $< -o $@
+
+$(EE_OBJS_DIR)ts_login_qr.o: $(TS_DIR)/login_qr.c | download_tailscale $(EE_OBJS_DIR)
+	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) -c $< -o $@
+
+$(EE_OBJS_DIR)ts_crypto.o: | download_tailscale $(EE_OBJS_DIR)
+	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) -c $(TS_WG)/crypto.c -o $@
+
+$(addprefix $(EE_OBJS_DIR)ts_,blake2s.o x25519.o chacha20.o chacha20poly1305.o poly1305-donna.o): $(EE_OBJS_DIR)ts_%.o: | download_tailscale $(EE_OBJS_DIR)
+	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) -Wno-stringop-overread -c $(TS_REF)/$*.c -o $@
+
+$(EE_OBJS_DIR)ts_cjson.o: | download_tailscale $(EE_OBJS_DIR)
+	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) -c $(TS_DIR)/cjson/cJSON.c -o $@
+
+$(EE_OBJS_DIR)ts_qrcode.o: | download_tailscale $(EE_OBJS_DIR)
+	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) -c $(TS_DIR)/qrcode/c/qrcodegen.c -o $@
+
+TS_IOP_SOURCES = $(wildcard $(TS_DIR)/iop/*.[ch] $(TS_DIR)/iop/wg_compat/*.h) \
+	$(TS_DIR)/iop/Makefile $(TS_DIR)/iop/imports.lst $(TS_DIR)/peer.h include/sif_dma.h
+
+$(TS_TLS_LIB): $(TS_DIR)/iop/Makefile $(wildcard $(TS_DIR)/iop/wg_compat/*.h) | download_tailscale
+	$(MAKE) -C $(TS_DIR)/iop ../bearssl/build-iop/libbearssl.a
+
+$(TS_DIR)/iop/tailscale-menu.irx: $(TS_IOP_SOURCES) $(TS_TLS_LIB) | download_tailscale
+	$(MAKE) -C $(TS_DIR)/iop
+
+$(TS_DIR)/iop/tailscale-ingame.irx: $(TS_IOP_SOURCES) $(TS_TLS_LIB) | download_tailscale
+	$(MAKE) -C $(TS_DIR)/iop TAILSCALE_LEGACY_IP=1
+
+$(EE_ASM_DIR)tailscale_menu.c: $(TS_DIR)/iop/tailscale-menu.irx | $(EE_ASM_DIR)
+	$(BIN2C) $< $@ tailscale_menu_irx
+
+$(TS_DIR)/unpack/unpack.irx: $(wildcard $(TS_DIR)/unpack/*.[ch]) $(TS_DIR)/unpack/Makefile $(TS_DIR)/unpack/imports.lst | download_tailscale
+	$(MAKE) -C $(TS_DIR)/unpack
+
+$(EE_ASM_DIR)tailscale_unpack.c: $(TS_DIR)/unpack/unpack.irx | $(EE_ASM_DIR)
+	$(BIN2C) $< $@ tailscale_unpack_irx
+
+# The TLS IRX and the legacy SMB modules share the EE core's low-memory IRX area.
+IRX_PACKER = $(TS_DIR)/pack_irx.py
+
+$(EE_ASM_DIR)tailscale_ingame.c: $(TS_DIR)/iop/tailscale-ingame.irx $(IRX_PACKER) | $(EE_ASM_DIR)
+$(EE_ASM_DIR)tailscale_smstcpip.c: modules/network/SMSTCPIP/SMSTCPIP.irx $(IRX_PACKER) | $(EE_ASM_DIR)
+$(EE_ASM_DIR)tailscale_smbinit.c: modules/network/smbinit/smbinit.irx $(IRX_PACKER) | $(EE_ASM_DIR)
+
+$(addprefix $(EE_ASM_DIR),tailscale_ingame.c tailscale_smstcpip.c tailscale_smbinit.c):
+	python3 $(IRX_PACKER) $< $@.packed
+	$(BIN2C) $@.packed $@ $(notdir $(basename $@))_irx
+	rm -f $@.packed
+endif

@@ -72,10 +72,13 @@ $(EE_OBJS_DIR)%.o : $(EE_SRC_DIR)%.s
 	@mkdir -p $(EE_OBJS_DIR)
 	$(EE_AS) $(EE_ASFLAGS) $< -o $@
 
-$(EE_BIN) : $(EE_OBJS)
+$(EE_BIN) : $(EE_OBJS) linkfile
 	$(EE_CC) $(EE_CFLAGS) $(EE_LDFLAGS) -o $(EE_BIN) $(EE_OBJS) $(EE_LIBS)
 
 all: $(EE_BIN)
+
+$(EE_OBJS_DIR)iopmgr.o $(EE_OBJS_DIR)modmgr.o: ../include/sif_dma.h
+$(EE_OBJS_DIR)modmgr.o: ../modules/network/tailscale/unpack/unpack.h
 
 clean:
 	rm -f -r $(EE_OBJS_DIR) $(EE_BIN) $(MAPFILE)

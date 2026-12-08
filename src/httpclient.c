@@ -1,4 +1,5 @@
 #include <string.h>
+#include <errno.h>
 #include <kernel.h>
 #include <sifrpc.h>
 
@@ -22,6 +23,24 @@ int HttpInit(void)
 void HttpDeinit(void)
 {
     memset(&SifRpcClient, 0, sizeof(SifRpcClientData_t));
+}
+
+int HttpResolveIPv4(const char *hostname, u8 address[4])
+{
+    size_t length = strlen(hostname);
+    if (length >= HTTP_CLIENT_DNS_NAME_MAX)
+        return -EINVAL;
+    memset(RpcTxBuffer, 0, HTTP_CLIENT_DNS_NAME_MAX);
+    memcpy(RpcTxBuffer, hostname, length);
+    int result = SifCallRpc(&SifRpcClient, HTTP_CLIENT_CMD_RESOLVE_IPV4, 0,
+                            RpcTxBuffer, HTTP_CLIENT_DNS_NAME_MAX, RpcRxBuffer,
+                            sizeof(struct HttpClientResolveResult), NULL, NULL);
+    if (result < 0)
+        return result;
+    const struct HttpClientResolveResult *reply = (const void *)RpcRxBuffer;
+    if (reply->result == 0)
+        memcpy(address, reply->address, sizeof(reply->address));
+    return reply->result;
 }
 
 int HttpEstabConnection(char *server, u16 port)

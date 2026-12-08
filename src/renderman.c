@@ -393,16 +393,24 @@ void rmDrawOverlayPixmap(GSTEXTURE *overlay, int x, int y, short aligned, int w,
     rmDrawQuad(&quad);
 }
 
+static void rmDrawNativeRect(int left, int top, int right, int bottom, u64 color)
+{
+    gsGlobal->PrimAlphaEnable = GS_SETTING_ON;
+    gsKit_prim_sprite(gsGlobal, left + fRenderXOff, top + fRenderYOff,
+                      right + fRenderXOff, bottom + fRenderYOff, order, color);
+    order++;
+}
+
 void rmDrawRect(int x, int y, int w, int h, u64 color)
 {
-    float fx = X_SCALE(x) + fRenderXOff;
-    float fy = Y_SCALE(y) + fRenderYOff;
-    float fw = X_SCALE(w);
-    float fh = Y_SCALE(h);
+    int left = X_SCALE(x);
+    int top = Y_SCALE(y);
+    rmDrawNativeRect(left, top, left + X_SCALE(w), top + Y_SCALE(h), color);
+}
 
-    gsGlobal->PrimAlphaEnable = GS_SETTING_ON;
-    gsKit_prim_sprite(gsGlobal, fx, fy, fx + fw, fy + fh, order, color);
-    order++;
+void rmDrawRectEdges(int left, int top, int right, int bottom, u64 color)
+{
+    rmDrawNativeRect(X_SCALE(left), Y_SCALE(top), X_SCALE(right), Y_SCALE(bottom), color);
 }
 
 void rmDrawLine(int x1, int y1, int x2, int y2, u64 color)

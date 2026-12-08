@@ -1,3 +1,7 @@
+#ifdef TAILSCALE
+#include "include/tailscale.h"
+#include <timer.h>
+#endif
 /*
   Copyright 2009, Ifcaro
   Licenced under Academic Free License version 3.0
@@ -564,15 +568,38 @@ static unsigned int sendIrxKernelRAM(const char *startup, const char *mode_str, 
         irxptr_tab[modcount].info = size_udpbd_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_UDPBD);
         irxptr_tab[modcount++].ptr = (void *)&udpbd_irx;
     }
+#ifdef TAILSCALE
+    bool tailnet_smb = (modules & CORE_IRX_SMB) && tailscaleActive();
+#endif
     if (modules & CORE_IRX_ETH) {
         irxptr_tab[modcount].info = size_smap_ingame_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMAP);
         irxptr_tab[modcount++].ptr = (void *)&smap_ingame_irx;
-        irxptr_tab[modcount].info = size_ingame_smstcpip_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMSTCPIP);
-        irxptr_tab[modcount++].ptr = (void *)&ingame_smstcpip_irx;
+#ifdef TAILSCALE
+        if (tailnet_smb) {
+            irxptr_tab[modcount].info = size_tailscale_unpack_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_UNPACK);
+            irxptr_tab[modcount++].ptr = (void *)&tailscale_unpack_irx;
+            irxptr_tab[modcount].info = size_tailscale_smstcpip_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMSTCPIP);
+            irxptr_tab[modcount++].ptr = (void *)&tailscale_smstcpip_irx;
+        } else
+#endif
+        {
+            irxptr_tab[modcount].info = size_ingame_smstcpip_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMSTCPIP);
+            irxptr_tab[modcount++].ptr = (void *)&ingame_smstcpip_irx;
+        }
     }
     if (modules & CORE_IRX_SMB) {
-        irxptr_tab[modcount].info = size_smbinit_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMBINIT);
-        irxptr_tab[modcount++].ptr = (void *)&smbinit_irx;
+#ifdef TAILSCALE
+        if (tailnet_smb) {
+            irxptr_tab[modcount].info = size_tailscale_ingame_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_TAILSCALE);
+            irxptr_tab[modcount++].ptr = (void *)&tailscale_ingame_irx;
+            irxptr_tab[modcount].info = size_tailscale_smbinit_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMBINIT);
+            irxptr_tab[modcount++].ptr = (void *)&tailscale_smbinit_irx;
+        } else
+#endif
+        {
+            irxptr_tab[modcount].info = size_smbinit_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMBINIT);
+            irxptr_tab[modcount++].ptr = (void *)&smbinit_irx;
+        }
     }
 
     if (modules & CORE_IRX_VMC) {
@@ -955,6 +982,12 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
     config->GameModeDesc[CORE_GAME_MODE_DESC_MAX_LEN - 1] = '\0';
 
     config->MMCEIGRSettings = mmceIGRSlots();
+#ifdef TAILSCALE
+    if (!strcmp(mode_str, "ETH_MODE")) {
+        config->useTailscale = tailscaleGamePeer(&config->tailscalePeer);
+        config->tailscaleClock = GetTimerSystemTime();
+    }
+#endif
 
     config->EnableDebug = gEnableDebug;
     config->HDDSpindown = gHDDSpindown;

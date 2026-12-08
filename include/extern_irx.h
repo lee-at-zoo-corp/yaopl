@@ -156,4 +156,12 @@ IMPORT_BIN2C(usb_pademu_irx);
 
 IMPORT_BIN2C(xhdd_irx);
 
+#ifdef TAILSCALE
+IMPORT_BIN2C(tailscale_menu_irx);
+IMPORT_BIN2C(tailscale_ingame_irx);
+IMPORT_BIN2C(tailscale_unpack_irx);
+IMPORT_BIN2C(tailscale_smstcpip_irx);
+IMPORT_BIN2C(tailscale_smbinit_irx);
+#endif
+
 #endif

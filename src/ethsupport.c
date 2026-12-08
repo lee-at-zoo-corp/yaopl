@@ -1,3 +1,6 @@
+#ifdef TAILSCALE
+#include "include/tailscale.h"
+#endif
 #include "include/opl.h"
 #include "include/lang.h"
 #include "include/gui.h"
@@ -23,11 +26,13 @@
 
 static char ethPrefix[40]; // Contains the full path to the folder where all the games are.
 static char *ethBase;
+static u8 smbServerIP[4];
 static int ethULSizePrev = -2;
 static time_t ethModifiedCDPrev;
 static time_t ethModifiedDVDPrev;
 static int ethGameCount = 0;
 static unsigned char ethModulesLoaded = 0;
+static bool smbModulesLoaded;
 static unsigned char ethSMAPLoaded = 0; // Stays set after ethDeinitModules(): the SMAP driver stays resident.
 static base_game_info_t *ethGames = NULL;
 
@@ -41,7 +46,7 @@ static int ethWaitValidNetIFLinkState(void);
 static int ethWaitValidDHCPState(void);
 static int ethGetNetIFLinkStatus(void);
 static int ethApplyNetIFConfig(void);
-static int ethApplyIPConfig(void);
+static int ethApplyIPConfig(bool renew_dhcp);
 static int ethReadNetConfig(void);
 
 static int ethInitSemaID = -1;
@@ -57,6 +62,29 @@ static int ethInitSema(void)
     return 0;
 }
 
+static bool ethResolveSMB(u8 address[4], bool overlay)
+{
+    if (gPCShareAddressType == SMB_ADDRESS_HOSTNAME) {
+        if (gPCShareHostname[0] == '\0')
+            return false;
+#ifdef TAILSCALE
+        if (overlay)
+            return tailscaleSelectSmbHostname(gPCShareHostname, gPCPort, address);
+#endif
+        return HttpResolveIPv4(gPCShareHostname, address) == 0;
+    }
+    if (!overlay && gPCShareAddressType == SMB_ADDRESS_NETBIOS)
+        return nbnsFindName(gPCShareNBAddress, address) == 0;
+
+    for (size_t i = 0; i < sizeof(smbServerIP); i++)
+        address[i] = pc_ip[i];
+#ifdef TAILSCALE
+    if (overlay)
+        return tailscaleSelectSmb(address, gPCPort);
+#endif
+    return true;
+}
+
 static void ethSMBConnect(void)
 {
     unsigned char share_ip_address[4];
@@ -64,6 +92,10 @@ static void ethSMBConnect(void)
     smbEcho_in_t echo;
     smbOpenShare_in_t openshare;
     int result;
+    bool overlay = false;
+#ifdef TAILSCALE
+    overlay = tailscaleActive();
+#endif
 
     if (gETHPrefix[0] != '\0')
         sprintf(ethPrefix, "%s%s\\", ethBase, gETHPrefix);
@@ -71,17 +103,11 @@ static void ethSMBConnect(void)
         strcpy(ethPrefix, ethBase);
 
     // open tcp connection with the server / logon to SMB server
-    if (gPCShareAddressIsNetBIOS) {
-        if (nbnsFindName(gPCShareNBAddress, share_ip_address) != 0) {
-            gNetworkStartup = ERROR_ETH_SMB_CONN;
-            return;
-        }
-
-        sprintf(logon.serverIP, "%u.%u.%u.%u", share_ip_address[0], share_ip_address[1], share_ip_address[2], share_ip_address[3]);
-    } else {
-        sprintf(logon.serverIP, "%u.%u.%u.%u", pc_ip[0], pc_ip[1], pc_ip[2], pc_ip[3]);
+    if (!ethResolveSMB(share_ip_address, overlay)) {
+        gNetworkStartup = ERROR_ETH_SMB_CONN;
+        return;
     }
-
+    sprintf(logon.serverIP, "%u.%u.%u.%u", share_ip_address[0], share_ip_address[1], share_ip_address[2], share_ip_address[3]);
     logon.serverPort = gPCPort;
 
     if (strlen(gPCPassword) > 0) {
@@ -112,11 +138,12 @@ static void ethSMBConnect(void)
     }
 
     if ((result = fileXioDevctl(ethBase, SMB_DEVCTL_LOGON, (void *)&logon, sizeof(logon), NULL, 0)) >= 0) {
+        memcpy(smbServerIP, share_ip_address, sizeof(smbServerIP));
         // SMB server alive test
         strcpy(echo.echo, "ALIVE ECHO TEST");
         echo.len = strlen("ALIVE ECHO TEST");
 
-        if (gPCShareAddressIsNetBIOS) {
+        if (!overlay && gPCShareAddressType == SMB_ADDRESS_NETBIOS) {
             // Since the SMB server can be connected to, update the IP address.
             pc_ip[0] = share_ip_address[0];
             pc_ip[1] = share_ip_address[1];
@@ -168,7 +195,7 @@ static void EthStatusCheckCb(s32 alarm_id, u16 time, void *common)
 
 static int WaitValidNetState(int (*checkingFunction)(void))
 {
-    int SemaID, retry_cycles;
+    int SemaID, retry_cycles, status;
     ee_sema_t SemaData;
 
     // Wait for a valid network status;
@@ -178,7 +205,7 @@ static int WaitValidNetState(int (*checkingFunction)(void))
     if ((SemaID = CreateSema(&SemaData)) < 0)
         return SemaID;
 
-    for (retry_cycles = 0; checkingFunction() == 0; retry_cycles++) {
+    for (retry_cycles = 0; (status = checkingFunction()) == 0; retry_cycles++) {
         SetAlarm(1000 * rmGetHsync(), &EthStatusCheckCb, &SemaID);
         WaitSema(SemaID);
 
@@ -190,7 +217,7 @@ static int WaitValidNetState(int (*checkingFunction)(void))
     }
 
     DeleteSema(SemaID);
-    return 0;
+    return status < 0 ? status : 0;
 }
 
 static int ethWaitValidNetIFLinkState(void)
@@ -203,7 +230,7 @@ static int ethWaitValidDHCPState(void)
     return WaitValidNetState(&ethGetDHCPStatus);
 }
 
-static int ethInitApplyConfig(void)
+static int ethInitApplyConfig(bool renew_dhcp)
 {
     LOG("ETHSUPPORT ApplyConfig\n");
 
@@ -220,12 +247,15 @@ static int ethInitApplyConfig(void)
         return ERROR_ETH_LINK_FAIL;
     }
 
-    ethApplyIPConfig();
-
-    // Wait for DHCP to initialize, if DHCP is enabled.
-    if (ps2_ip_use_dhcp && (ethWaitValidDHCPState() != 0)) {
+    int result = ethApplyIPConfig(renew_dhcp);
+    if (ps2_ip_use_dhcp && (result < 0 || ethWaitValidDHCPState() != 0)) {
         gNetworkStartup = ERROR_ETH_DHCP_FAIL;
         return ERROR_ETH_DHCP_FAIL;
+    }
+
+    if (result < 0) {
+        gNetworkStartup = ERROR_ETH_MODULE_NETIF_FAILURE;
+        return ERROR_ETH_MODULE_NETIF_FAILURE;
     }
 
     return 0;
@@ -236,7 +266,7 @@ int ethApplyConfig(void)
     int ret;
 
     WaitSema(ethInitSemaID);
-    ret = ethInitApplyConfig();
+    ret = ethInitApplyConfig(false);
     SignalSema(ethInitSemaID);
 
     return ret;
@@ -247,7 +277,7 @@ static void ethInitSMB(void)
     int ret;
 
     WaitSema(ethInitSemaID);
-    ret = ethInitApplyConfig();
+    ret = ethInitApplyConfig(false);
     SignalSema(ethInitSemaID);
 
     if (ret != 0) {
@@ -331,6 +361,7 @@ void ethDeinitModules(void)
         nbnsDeinit();
         NetManDeinit();
         ethModulesLoaded = 0;
+        smbModulesLoaded = false;
         gNetworkStartup = ERROR_ETH_NOT_STARTED;
 
         if (ethInitSemaID >= 0) {
@@ -359,12 +390,27 @@ int ethLoadInitModules(void)
     WaitSema(ethInitSemaID);
 
     if ((ret = ethLoadModules()) == 0) {
-        ret = ethInitApplyConfig();
+        ret = ethInitApplyConfig(false);
     }
 
     SignalSema(ethInitSemaID);
 
     return ret;
+}
+
+int ethRenewDHCP(void)
+{
+    if (ethInitSema() < 0)
+        return ERROR_ETH_MODULE_NETIF_FAILURE;
+
+    WaitSema(ethInitSemaID);
+    const int startup = gNetworkStartup;
+    int result = ethLoadModules();
+    result = result == 0 ? ethInitApplyConfig(true) : gNetworkStartup;
+    gNetworkStartup = startup;
+    SignalSema(ethInitSemaID);
+
+    return result;
 }
 
 void ethDisplayErrorStatus(void)
@@ -423,6 +469,7 @@ static void smbLoadModules(void)
             LOG("[NBNS]:\n");
             sysLoadModuleBuffer(&nbns_irx, size_nbns_irx, 0, NULL);
             nbnsInit();
+            smbModulesLoaded = true;
 
             LOG("SMBSUPPORT Modules loaded\n");
             ethInitSMB();
@@ -438,8 +485,9 @@ void ethInit(item_list_t *itemList)
     if (ethInitSema() < 0)
         return;
 
-    if (gNetworkStartup >= ERROR_ETH_SMB_CONN) {
+    if (smbModulesLoaded) {
         LOG("ETHSUPPORT Re-Init\n");
+        gNetworkStartup = ERROR_ETH_SMB_CONN;
         thmRemoveElements(ethBase);
         lngRemoveLanguages(ethBase);
         ethULSizePrev = -2;
@@ -466,6 +514,21 @@ item_list_t *ethGetObject(int initOnly)
         return NULL;
     return &ethGameList;
 }
+
+#ifdef TAILSCALE
+void ethInvalidateSMB(void)
+{
+    if (!ethGameList.enabled)
+        return;
+
+    // The previous share was mounted on a different network. Drop its list
+    // without sending any requests to the old SMB server.
+    gNetworkStartup = ERROR_ETH_NOT_STARTED;
+    ethULSizePrev = -2;
+    ethGameCount = 0;
+    ioPutRequest(IO_MENU_UPDATE_DEFFERED, &ethGameList.mode);
+}
+#endif
 
 static int ethNeedsUpdate(item_list_t *itemList)
 {
@@ -610,6 +673,12 @@ static void ethLaunchGame(item_list_t *itemList, int id, config_set_t *configSet
         return;
     }
 
+#ifdef TAILSCALE
+    if (tailscaleActive() && !tailscaleSelectSmb(smbServerIP, gPCPort)) {
+        guiMsgBox("Tailscale could not reach the SMB server.", 0, NULL);
+        return;
+    }
+#endif
     char vmc_name[32];
     int vmc_id, size_mcemu_irx = 0;
     smb_vmc_infos_t smb_vmc_infos;
@@ -679,7 +748,7 @@ static void ethLaunchGame(item_list_t *itemList, int id, config_set_t *configSet
             settings->common.flags |= IOPCORE_SMB_FORMAT_USBLD;
     }
 
-    sprintf(settings->smb_ip, "%u.%u.%u.%u", pc_ip[0], pc_ip[1], pc_ip[2], pc_ip[3]);
+    sprintf(settings->smb_ip, "%u.%u.%u.%u", smbServerIP[0], smbServerIP[1], smbServerIP[2], smbServerIP[3]);
     settings->smb_port = gPCPort;
     strcpy(settings->smb_share, gPCShareName);
     strcpy(settings->smb_prefix, gETHPrefix);
@@ -870,6 +939,19 @@ int ethGetNetConfig(u8 *ip_address, u8 *netmask, u8 *gateway)
     return result;
 }
 
+int ethGetDHCPLease(u8 *ip_address, u8 *netmask, u8 *gateway, u8 *dns)
+{
+    if (!ethModulesLoaded || ethGetDHCPStatus() != 1 || ethGetNetConfig(ip_address, netmask, gateway) < 0)
+        return -1;
+
+    const struct ip4_addr *server = dns_getserver(0);
+    dns[0] = ip4_addr1(server);
+    dns[1] = ip4_addr2(server);
+    dns[2] = ip4_addr3(server);
+    dns[3] = ip4_addr4(server);
+    return 0;
+}
+
 static int ethApplyNetIFConfig(void)
 {
     int mode, result;
@@ -906,7 +988,7 @@ static int ethGetNetIFLinkStatus(void)
     return (NetManIoctl(NETMAN_NETIF_IOCTL_GET_LINK_STATUS, NULL, 0, NULL, 0) == NETMAN_NETIF_ETH_LINK_STATE_UP);
 }
 
-static int ethApplyIPConfig(void)
+static int ethApplyIPConfig(bool renew_dhcp)
 {
     t_ip_info ip_info;
     struct ip4_addr ipaddr, netmask, gw, dns;
@@ -914,6 +996,14 @@ static int ethApplyIPConfig(void)
     int result;
 
     if ((result = ps2ip_getconfig("sm0", &ip_info)) >= 0) {
+        // Disabling DHCP releases the old lease. Enabling it again starts a new request.
+        if (renew_dhcp && ip_info.dhcp_enabled) {
+            ip_info.dhcp_enabled = 0;
+            result = ps2ip_setconfig(&ip_info);
+            if (result < 0)
+                return result;
+        }
+
         IP4_ADDR(&ipaddr, ps2_ip[0], ps2_ip[1], ps2_ip[2], ps2_ip[3]);
         IP4_ADDR(&netmask, ps2_netmask[0], ps2_netmask[1], ps2_netmask[2], ps2_netmask[3]);
         IP4_ADDR(&gw, ps2_gateway[0], ps2_gateway[1], ps2_gateway[2], ps2_gateway[3]);
@@ -961,7 +1051,7 @@ int ethGetDHCPStatus(void)
 
     if ((result = ps2ip_getconfig("sm0", &ip_info)) >= 0) {
         if (ip_info.dhcp_enabled) {
-            result = (ip_info.dhcp_status == DHCP_STATE_BOUND || (ip_info.dhcp_status == DHCP_STATE_OFF));
+            result = (ip_info.dhcp_status == DHCP_STATE_BOUND);
         } else
             result = -1;
     }
