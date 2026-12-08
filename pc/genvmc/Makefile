@@ -16,7 +16,9 @@ clean:
 	rm -f -r bin
 	rm -f src/*.o
 
-rebuild: clean all
+rebuild:
+	$(MAKE) clean
+	$(MAKE) all
 
 bin/genvmc: src/genvmc.o
 	@mkdir -p bin

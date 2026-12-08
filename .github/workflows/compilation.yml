@@ -75,8 +75,10 @@ jobs:
           exit 1
         fi
 
-    - name: Compile -> make clean release
-      run: make --trace clean release ${{ inputs.make_args }}
+    - name: Build release
+      run: |
+        make --trace clean ${{ inputs.make_args }}
+        make --trace release ${{ inputs.make_args }}
 
     - name: Report the toolchain and the embedded ps2sdk modules
       run: |

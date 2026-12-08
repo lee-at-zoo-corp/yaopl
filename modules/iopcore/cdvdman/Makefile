@@ -1,4 +1,4 @@
-IOP_OBJS = cdvdman.o ioops.o ncmd.o scmd.o searchfile.o streaming.o ioplib_util.o smsutils.o imports.o exports.o ../../isofs/zso.o ../../isofs/lz4.o
+IOP_OBJS = cdvdman.o ioops.o ncmd.o scmd.o searchfile.o streaming.o ioplib_util.o smsutils.o imports.o exports.o zso.o lz4.o
 USE_DEV9 ?= 0
 
 ifeq ($(USE_HDD),1)
@@ -81,6 +81,11 @@ IOP_OBJS += dev9.o
 IOP_CFLAGS += -D__USE_DEV9
 endif
 
+# Compile the shared sources into each variant's own object directory.
+IOP_OBJS_DIR ?= obj/
+$(addprefix $(IOP_OBJS_DIR),zso.o lz4.o): $(IOP_OBJS_DIR)%.o: ../../isofs/%.c
+	$(DIR_GUARD)
+	$(IOP_C_COMPILE) -c $< -o $@
+
 include $(PS2SDK)/Defs.make
 include ../../Rules.bin.make
-include $(PS2SDK)/samples/Makefile.iopglobal

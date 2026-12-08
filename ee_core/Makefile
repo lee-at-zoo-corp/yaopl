@@ -22,7 +22,7 @@ EE_OBJS = main.o syshook.o iopmgr.o modmgr.o util.o patches.o patches_asm.o \
 MAPFILE = ee_core.map
 
 EE_INCS := -I$(PS2SDK)/ee/include -I$(PS2SDK)/common/include -I$(PS2SDK)/ports/include -Iinclude -I.
-EE_CFLAGS = -D_EE -Os -G0 -Wall $(EE_INCS)
+EE_CFLAGS = -D_EE -Os -G0 -Wall $(EE_INCS) -MMD -MP
 
 ifeq ($(EESIO_DEBUG),1)
     EE_CFLAGS += -D__EESIO_DEBUG
@@ -87,3 +87,12 @@ clean_all:
 	rm -f -r $(EE_OBJS_DIR) $(EE_BIN) $(MAPFILE)
 
 include $(PS2SDK)/samples/Makefile.pref
+include ../build-config.mk
+
+EE_BUILD_CONFIG = $(EE_OBJS_DIR).build-config
+$(EE_BUILD_CONFIG): FORCE_BUILD_CHECK
+	$(call write-build-config,$(EE_CC) $(EE_CFLAGS) $(EE_ASFLAGS) $(EE_LDFLAGS) $(EE_LIBS) $(EE_OBJS))
+
+$(EE_OBJS) $(EE_BIN): $(EE_BUILD_CONFIG)
+
+-include $(EE_OBJS:.o=.d)

@@ -19,10 +19,6 @@ IOP_OBJS = main.o tunnel.o disco.o derp.o derp_tcp.o nacl_box.o wireguard.o wire
 IOP_LIBS += $(TLS_LIB) -lgcc
 WG_INCS = -Iwg_compat -I$(WIREGUARD) -I$(REF)
 
-include $(PS2SDK)/Defs.make
-include ../../../Rules.bin.make
-include $(PS2SDK)/samples/Makefile.iopglobal
-
 $(IOP_OBJS_DIR)tunnel.o: tunnel.c tunnel.h disco.h derp.h ../peer.h
 	$(DIR_GUARD)
 	$(IOP_CC) $(WG_INCS) $(IOP_CFLAGS) -c $< -o $@
@@ -47,9 +43,9 @@ $(IOP_OBJS_DIR)wireguard-filter.o: $(WIREGUARD)/wireguard-filter.c
 	$(IOP_CC) $(WG_INCS) $(IOP_CFLAGS) -c $< -o $@
 
 
-$(IOP_BIN_ELF): $(TLS_LIB)
-
 $(TLS_LIB): Makefile $(wildcard wg_compat/*.h)
+	# BearSSL does not order object compilation after creating this directory.
+	mkdir -p $(BEARSSL)/build-iop/obj
 	$(MAKE) -C $(BEARSSL) lib BUILD=build-iop CC=$(IOP_CC) AR=$(IOP_AR) \
 		CFLAGS="-Os -G0 -fno-builtin -msoft-float -mno-explicit-relocs -ffreestanding \
 		-I$(abspath wg_compat) -DBR_USE_URANDOM=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_GETENTROPY=0"
@@ -69,3 +65,8 @@ $(IOP_OBJS_DIR)nacl_box.c: $(NACL)/nacl_box.c
 
 $(IOP_OBJS_DIR)nacl_box.o: $(IOP_OBJS_DIR)nacl_box.c
 	$(IOP_CC) $(WG_INCS) -I$(NACL) $(IOP_CFLAGS) -c $< -o $@
+
+include $(PS2SDK)/Defs.make
+include ../../../Rules.bin.make
+
+$(IOP_BIN_ELF): $(TLS_LIB)

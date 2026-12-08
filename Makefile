@@ -257,7 +257,7 @@ endif
 
 EE_OBJS += $(FRONTEND_OBJS) $(GFX_OBJS) $(AUDIO_OBJS) $(MISC_OBJS) $(EECORE_OBJS) $(IOP_OBJS)
 EE_OBJS := $(EE_OBJS:%=$(EE_OBJS_DIR)%)
-EE_DEPS = $($(filter %.o,$(EE_OBJS)):%.o=%.d)
+EE_DEPS = $(patsubst %.o,%.d,$(filter %.o,$(EE_OBJS)))
 
 # To help linking getting rid off unused functions and data
 EE_CFLAGS += -fdata-sections -ffunction-sections
@@ -269,7 +269,7 @@ EE_LDFLAGS += -fdata-sections -ffunction-sections -Wl,--gc-sections
 
 ifdef PS2SDK
 
-all: download_lng download_lwNBD languages
+all: languages
 	echo "Building Open PS2 Loader $(OPL_VERSION)..."
 	echo "-Interface"
 ifneq ($(NOT_PACKED),1)
@@ -278,7 +278,8 @@ else
 	$(MAKE) $(EE_BIN)
 endif
 
-release: download_lng download_lwNBD languages $(EE_VPKD).ZIP
+release: languages
+	$(MAKE) $(EE_VPKD).ZIP
 
 debug:
 	$(MAKE) DEBUG=1 all
@@ -304,7 +305,7 @@ iopcore_ppctty_debug:
 ingame_ppctty_debug:
 	$(MAKE) DEBUG=1 INGAME_DEBUG=1 TTY_APPROACH=PPC_UART all
 
-clean:	download_lwNBD
+clean:
 	echo "Cleaning..."
 	echo "-Interface"
 	rm -fr $(MAPFILE) $(EE_BIN) $(EE_BIN_PACKED) $(EE_BIN_STRIPPED) $(EE_VPKD).* $(EE_OBJS_DIR) $(EE_ASM_DIR)
@@ -359,7 +360,7 @@ clean:	download_lwNBD
 	echo " -genvmc"
 	$(MAKE) -C modules/vmc/genvmc clean
 	echo " -lwnbdsvr"
-	$(MAKE) -C modules/network/lwNBD/ TARGET=iop clean
+	test ! -d modules/network/lwNBD || $(MAKE) -C modules/network/lwNBD TARGET=iop clean
 	echo " -udptty-ingame"
 	$(MAKE) -C modules/debug/udptty-ingame clean
 	echo " -ps2link"
@@ -373,11 +374,9 @@ clean:	download_lwNBD
 	$(MAKE) -C modules/pademu USE_USB=1 clean
 	echo " -usbd_mini"
 	$(MAKE) -C modules/usb/usbd_mini clean
-ifeq ($(TAILSCALE),1)
 	$(MAKE) -C modules/network/tailscale/iop clean
 	$(MAKE) -C modules/network/tailscale/iop TAILSCALE_LEGACY_IP=1 clean
 	$(MAKE) -C modules/network/tailscale/unpack clean
-endif
 	echo " -mmce modules"
 	test ! -d modules/mmce/mmceman/mmceman || $(MAKE) -C modules/mmce/mmceman clean
 	echo " -udpbd modules"
@@ -391,7 +390,9 @@ realclean: clean
 	echo "-Language"
 	rm -fr $(LNG_SRC_DIR) $(LNG_DIR)lang_*.lng $(INTERNAL_LANGUAGE_C) $(INTERNAL_LANGUAGE_H)
 
-rebuild: clean all
+rebuild:
+	$(MAKE) clean
+	$(MAKE) all
 
 run: $(EE_BIN_PACKED)
 	ps2client -h 192.168.1.10 execee host:$<
@@ -435,7 +436,9 @@ $(EE_VPKD).ZIP: $(EE_VPKD).ELF CREDITS LICENSE
 	zip -r $@ $^
 	echo "Package Complete: $@"
 
-ee_core/ee_core.elf: ee_core ee_core/Makefile ee_core/linkfile ee_core/src/modmgr.c ee_core/src/iopmgr.c ee_core/include/coreconfig.h ee_core/include/modules.h include/sif_dma.h modules/network/tailscale/peer.h modules/network/tailscale/unpack/unpack.h
+# Let each sub-Makefile check its inputs. A directory timestamp does not
+# change when an existing source file inside it is edited.
+ee_core/ee_core.elf: ee_core FORCE_BUILD_CHECK
 	echo "-EE core"
 	$(MAKE) $(IGS_FLAGS) $(PADEMU_FLAGS) $(EECORE_EXTRA_FLAGS) -C $<
 
@@ -445,7 +448,7 @@ $(EE_ASM_DIR)ee_core.c: ee_core/ee_core.elf | $(EE_ASM_DIR)
 $(EE_ASM_DIR)udnl.c: $(UDNL_OUT) | $(EE_ASM_DIR)
 	$(BIN2C) $(UDNL_OUT) $@ udnl_irx
 
-modules/iopcore/imgdrv/imgdrv.irx: modules/iopcore/imgdrv
+modules/iopcore/imgdrv/imgdrv.irx: modules/iopcore/imgdrv FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)imgdrv.c: modules/iopcore/imgdrv/imgdrv.irx | $(EE_ASM_DIR)
@@ -454,103 +457,103 @@ $(EE_ASM_DIR)imgdrv.c: modules/iopcore/imgdrv/imgdrv.irx | $(EE_ASM_DIR)
 $(EE_ASM_DIR)eesync.c: $(PS2SDK)/iop/irx/eesync-nano.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/iopcore/cdvdman/bdm_cdvdman.irx: modules/iopcore/cdvdman
+modules/iopcore/cdvdman/bdm_cdvdman.irx: modules/iopcore/cdvdman FORCE_BUILD_CHECK
 	$(MAKE) $(CDVDMAN_PS2LOGO_FLAGS) $(CDVDMAN_DEBUG_FLAGS) USE_BDM=1 -C $< all
 
 $(EE_ASM_DIR)bdm_cdvdman.c: modules/iopcore/cdvdman/bdm_cdvdman.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/iopcore/cdvdman/bdm_ata_cdvdman.irx: modules/iopcore/cdvdman
+modules/iopcore/cdvdman/bdm_ata_cdvdman.irx: modules/iopcore/cdvdman FORCE_BUILD_CHECK
 	$(MAKE) $(CDVDMAN_PS2LOGO_FLAGS) $(CDVDMAN_DEBUG_FLAGS) USE_BDM_ATA=1 -C $< all
 
 $(EE_ASM_DIR)bdm_ata_cdvdman.c: modules/iopcore/cdvdman/bdm_ata_cdvdman.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ bdm_ata_cdvdman_irx
 
-modules/iopcore/cdvdman/bdm_udp_cdvdman.irx: modules/iopcore/cdvdman
+modules/iopcore/cdvdman/bdm_udp_cdvdman.irx: modules/iopcore/cdvdman FORCE_BUILD_CHECK
 	$(MAKE) $(CDVDMAN_PS2LOGO_FLAGS) $(CDVDMAN_DEBUG_FLAGS) USE_BDM_UDP=1 -C $< all
 
 $(EE_ASM_DIR)bdm_udp_cdvdman.c: modules/iopcore/cdvdman/bdm_udp_cdvdman.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ bdm_udp_cdvdman_irx
 
-modules/iopcore/cdvdman/mmce_cdvdman.irx: modules/iopcore/cdvdman
+modules/iopcore/cdvdman/mmce_cdvdman.irx: modules/iopcore/cdvdman FORCE_BUILD_CHECK
 	$(MAKE) $(CDVDMAN_PS2LOGO_FLAGS) $(CDVDMAN_DEBUG_FLAGS) USE_MMCE=1 -C $< all
 
 $(EE_ASM_DIR)mmce_cdvdman.c: modules/iopcore/cdvdman/mmce_cdvdman.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/iopcore/cdvdman/smb_cdvdman.irx: modules/iopcore/cdvdman
+modules/iopcore/cdvdman/smb_cdvdman.irx: modules/iopcore/cdvdman FORCE_BUILD_CHECK
 	$(MAKE) $(CDVDMAN_PS2LOGO_FLAGS) $(CDVDMAN_DEBUG_FLAGS) USE_SMB=1 -C $< all
 
 $(EE_ASM_DIR)smb_cdvdman.c: modules/iopcore/cdvdman/smb_cdvdman.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/iopcore/cdvdman/hdd_cdvdman.irx: modules/iopcore/cdvdman
+modules/iopcore/cdvdman/hdd_cdvdman.irx: modules/iopcore/cdvdman FORCE_BUILD_CHECK
 	$(MAKE) $(CDVDMAN_PS2LOGO_FLAGS) $(CDVDMAN_DEBUG_FLAGS) USE_HDD=1 -C $< all
 
 $(EE_ASM_DIR)hdd_cdvdman.c: modules/iopcore/cdvdman/hdd_cdvdman.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/iopcore/cdvdman/hdd_hdpro_cdvdman.irx: modules/iopcore/cdvdman
+modules/iopcore/cdvdman/hdd_hdpro_cdvdman.irx: modules/iopcore/cdvdman FORCE_BUILD_CHECK
 	$(MAKE) $(CDVDMAN_PS2LOGO_FLAGS) $(CDVDMAN_DEBUG_FLAGS) USE_HDPRO=1 -C $< all
 
 $(EE_ASM_DIR)hdd_hdpro_cdvdman.c: modules/iopcore/cdvdman/hdd_hdpro_cdvdman.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/iopcore/cdvdfsv/cdvdfsv.irx: modules/iopcore/cdvdfsv
+modules/iopcore/cdvdfsv/cdvdfsv.irx: modules/iopcore/cdvdfsv FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)cdvdfsv.c: modules/iopcore/cdvdfsv/cdvdfsv.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/iopcore/patches/iremsndpatch/iremsndpatch.irx: modules/iopcore/patches/iremsndpatch
+modules/iopcore/patches/iremsndpatch/iremsndpatch.irx: modules/iopcore/patches/iremsndpatch FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)iremsndpatch.c: modules/iopcore/patches/iremsndpatch/iremsndpatch.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/iopcore/patches/apemodpatch/apemodpatch.irx: modules/iopcore/patches/apemodpatch
+modules/iopcore/patches/apemodpatch/apemodpatch.irx: modules/iopcore/patches/apemodpatch FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)apemodpatch.c: modules/iopcore/patches/apemodpatch/apemodpatch.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/iopcore/patches/f2techioppatch/f2techioppatch.irx: modules/iopcore/patches/f2techioppatch
+modules/iopcore/patches/f2techioppatch/f2techioppatch.irx: modules/iopcore/patches/f2techioppatch FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)f2techioppatch.c: modules/iopcore/patches/f2techioppatch/f2techioppatch.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/iopcore/patches/cleareffects/cleareffects.irx: modules/iopcore/patches/cleareffects
+modules/iopcore/patches/cleareffects/cleareffects.irx: modules/iopcore/patches/cleareffects FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)cleareffects.c: modules/iopcore/patches/cleareffects/cleareffects.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/iopcore/resetspu/resetspu.irx: modules/iopcore/resetspu
+modules/iopcore/resetspu/resetspu.irx: modules/iopcore/resetspu FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)resetspu.c: modules/iopcore/resetspu/resetspu.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/mcemu/bdm_mcemu.irx: modules/mcemu
+modules/mcemu/bdm_mcemu.irx: modules/mcemu FORCE_BUILD_CHECK
 	$(MAKE) $(MCEMU_DEBUG_FLAGS) $(PADEMU_FLAGS) USE_BDM=1 -C $< all
 
-$(EE_ASM_DIR)bdm_mcemu.c: modules/mcemu/bdm_mcemu.irx
+$(EE_ASM_DIR)bdm_mcemu.c: modules/mcemu/bdm_mcemu.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/mcemu/hdd_mcemu.irx: modules/mcemu
+modules/mcemu/hdd_mcemu.irx: modules/mcemu FORCE_BUILD_CHECK
 	$(MAKE) $(MCEMU_DEBUG_FLAGS) $(PADEMU_FLAGS) USE_HDD=1 -C $< all
 
-$(EE_ASM_DIR)hdd_mcemu.c: modules/mcemu/hdd_mcemu.irx
+$(EE_ASM_DIR)hdd_mcemu.c: modules/mcemu/hdd_mcemu.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/mcemu/smb_mcemu.irx: modules/mcemu
+modules/mcemu/smb_mcemu.irx: modules/mcemu FORCE_BUILD_CHECK
 	$(MAKE) $(MCEMU_DEBUG_FLAGS) $(PADEMU_FLAGS) USE_SMB=1 -C $< all
 
-$(EE_ASM_DIR)smb_mcemu.c: modules/mcemu/smb_mcemu.irx
+$(EE_ASM_DIR)smb_mcemu.c: modules/mcemu/smb_mcemu.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/isofs/isofs.irx: modules/isofs
+modules/isofs/isofs.irx: modules/isofs FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)isofs.c: modules/isofs/isofs.irx | $(EE_ASM_DIR)
@@ -611,40 +614,40 @@ $(EE_ASM_DIR)libsd.c: $(PS2SDK)/iop/irx/libsd.irx | $(EE_ASM_DIR)
 $(EE_ASM_DIR)audsrv.c: $(PS2SDK)/iop/irx/audsrv.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-$(EE_OBJS_DIR)libds34bt.a: modules/ds34bt/ee/libds34bt.a
+$(EE_OBJS_DIR)libds34bt.a: modules/ds34bt/ee/libds34bt.a | $(EE_OBJS_DIR)
 	cp $< $@
 
-modules/ds34bt/ee/libds34bt.a: modules/ds34bt/ee
+modules/ds34bt/ee/libds34bt.a: modules/ds34bt/ee FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
-modules/ds34bt/iop/ds34bt.irx: modules/ds34bt/iop
+modules/ds34bt/iop/ds34bt.irx: modules/ds34bt/iop FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)ds34bt.c: modules/ds34bt/iop/ds34bt.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-$(EE_OBJS_DIR)libds34usb.a: modules/ds34usb/ee/libds34usb.a
+$(EE_OBJS_DIR)libds34usb.a: modules/ds34usb/ee/libds34usb.a | $(EE_OBJS_DIR)
 	cp $< $@
 
-modules/ds34usb/ee/libds34usb.a: modules/ds34usb/ee
+modules/ds34usb/ee/libds34usb.a: modules/ds34usb/ee FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
-modules/ds34usb/iop/ds34usb.irx: modules/ds34usb/iop
+modules/ds34usb/iop/ds34usb.irx: modules/ds34usb/iop FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)ds34usb.c: modules/ds34usb/iop/ds34usb.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/pademu/bt_pademu.irx: modules/pademu
+modules/pademu/bt_pademu.irx: modules/pademu FORCE_BUILD_CHECK
 	$(MAKE) -C $< USE_BT=1
 
-$(EE_ASM_DIR)bt_pademu.c: modules/pademu/bt_pademu.irx
+$(EE_ASM_DIR)bt_pademu.c: modules/pademu/bt_pademu.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/pademu/usb_pademu.irx: modules/pademu
+modules/pademu/usb_pademu.irx: modules/pademu FORCE_BUILD_CHECK
 	$(MAKE) -C $< USE_USB=1
 
-$(EE_ASM_DIR)usb_pademu.c: modules/pademu/usb_pademu.irx
+$(EE_ASM_DIR)usb_pademu.c: modules/pademu/usb_pademu.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
 $(EE_ASM_DIR)bdm.c: $(PS2SDK)/iop/irx/bdm.irx | $(EE_ASM_DIR)
@@ -678,7 +681,7 @@ $(EE_ASM_DIR)mx4sio_bd.c: $(PS2SDK)/iop/irx/mx4sio_bd_mini.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 endif
 
-modules/bdmevent/bdmevent.irx: modules/bdmevent
+modules/bdmevent/bdmevent.irx: modules/bdmevent FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)bdmevent.c: modules/bdmevent/bdmevent.irx | $(EE_ASM_DIR)
@@ -687,7 +690,7 @@ $(EE_ASM_DIR)bdmevent.c: modules/bdmevent/bdmevent.irx | $(EE_ASM_DIR)
 $(EE_ASM_DIR)ps2dev9.c: $(PS2SDK)/iop/irx/ps2dev9.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/network/SMSUTILS/SMSUTILS.irx: modules/network/SMSUTILS
+modules/network/SMSUTILS/SMSUTILS.irx: modules/network/SMSUTILS FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)smsutils.c: modules/network/SMSUTILS/SMSUTILS.irx | $(EE_ASM_DIR)
@@ -696,14 +699,13 @@ $(EE_ASM_DIR)smsutils.c: modules/network/SMSUTILS/SMSUTILS.irx | $(EE_ASM_DIR)
 $(EE_ASM_DIR)ps2ip.c: $(PS2SDK)/iop/irx/ps2ip-nm.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/network/SMSTCPIP/SMSTCPIP.irx: modules/network/SMSTCPIP modules/network/SMSTCPIP/tcp.c modules/network/SMSTCPIP/tcp_in.c modules/network/SMSTCPIP/sockets.c modules/network/SMSTCPIP/exports.tab
-	$(MAKE) $(SMSTCPIP_INGAME_CFLAGS) -C $< clean
+modules/network/SMSTCPIP/SMSTCPIP.irx: modules/network/SMSTCPIP FORCE_BUILD_CHECK
 	$(MAKE) $(SMSTCPIP_INGAME_CFLAGS) -C $< all
 
 $(EE_ASM_DIR)ingame_smstcpip.c: modules/network/SMSTCPIP/SMSTCPIP.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/network/smap-ingame/smap.irx: modules/network/smap-ingame
+modules/network/smap-ingame/smap.irx: modules/network/smap-ingame FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)smap_ingame.c: modules/network/smap-ingame/smap.irx | $(EE_ASM_DIR)
@@ -721,7 +723,7 @@ $(EE_ASM_DIR)ps2ips.c: $(PS2SDK)/iop/irx/ps2ips.irx | $(EE_ASM_DIR)
 $(EE_ASM_DIR)smbman.c: $(PS2SDK)/iop/irx/smbman.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/network/smbinit/smbinit.irx: modules/network/smbinit
+modules/network/smbinit/smbinit.irx: modules/network/smbinit FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)smbinit.c: modules/network/smbinit/smbinit.irx | $(EE_ASM_DIR)
@@ -736,26 +738,26 @@ $(EE_ASM_DIR)hdpro_atad.c: $(PS2SDK)/iop/irx/hdproatad.irx | $(EE_ASM_DIR)
 $(EE_ASM_DIR)poweroff.c: $(PS2SDK)/iop/irx/poweroff.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/hdd/xhdd/xhdd.irx: modules/hdd/xhdd
+modules/hdd/xhdd/xhdd.irx: modules/hdd/xhdd FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)xhdd.c: modules/hdd/xhdd/xhdd.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-$(EE_ASM_DIR)ps2hdd.c: $(PS2SDK)/iop/irx/ps2hdd-osd.irx
+$(EE_ASM_DIR)ps2hdd.c: $(PS2SDK)/iop/irx/ps2hdd-osd.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-$(EE_ASM_DIR)ps2fs.c: $(PS2SDK)/iop/irx/ps2fs-osd.irx
+$(EE_ASM_DIR)ps2fs.c: $(PS2SDK)/iop/irx/ps2fs-osd.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/vmc/genvmc/genvmc.irx: modules/vmc/genvmc
+modules/vmc/genvmc/genvmc.irx: modules/vmc/genvmc FORCE_BUILD_CHECK
 	$(MAKE) $(MOD_DEBUG_FLAGS) -C $<
 
 $(EE_ASM_DIR)genvmc.c: modules/vmc/genvmc/genvmc.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/network/lwNBD/lwnbdsvr.irx: modules/network/lwNBD
-	$(MAKE) TARGET=iop -C $<
+modules/network/lwNBD/lwnbdsvr.irx: download_lwNBD
+	$(MAKE) TARGET=iop -C modules/network/lwNBD
 
 $(EE_ASM_DIR)lwnbdsvr.c: modules/network/lwNBD/lwnbdsvr.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
@@ -766,7 +768,7 @@ $(EE_ASM_DIR)udptty.c: $(PS2SDK)/iop/irx/udptty.irx | $(EE_ASM_DIR)
 $(EE_ASM_DIR)ppctty.c: $(PS2SDK)/iop/irx/ppctty.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/debug/udptty-ingame/udptty.irx: modules/debug/udptty-ingame
+modules/debug/udptty-ingame/udptty.irx: modules/debug/udptty-ingame FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)udptty-ingame.c: modules/debug/udptty-ingame/udptty.irx | $(EE_ASM_DIR)
@@ -775,19 +777,19 @@ $(EE_ASM_DIR)udptty-ingame.c: modules/debug/udptty-ingame/udptty.irx | $(EE_ASM_
 $(EE_ASM_DIR)ioptrap.c: $(PS2SDK)/iop/irx/ioptrap.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/debug/ps2link/ps2link.irx: modules/debug/ps2link
+modules/debug/ps2link/ps2link.irx: modules/debug/ps2link FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)ps2link.c: modules/debug/ps2link/ps2link.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-modules/network/nbns/nbns.irx: modules/network/nbns
+modules/network/nbns/nbns.irx: modules/network/nbns FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)nbns-iop.c: modules/network/nbns/nbns.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ nbns_irx
 
-modules/network/httpclient/httpclient.irx: modules/network/httpclient modules/network/httpclient/main.c modules/network/httpclient/httpclient.c modules/network/common/httpclient.h
+modules/network/httpclient/httpclient.irx: modules/network/httpclient FORCE_BUILD_CHECK
 	$(MAKE) -C $<
 
 $(EE_ASM_DIR)httpclient-iop.c: modules/network/httpclient/httpclient.irx | $(EE_ASM_DIR)
@@ -894,7 +896,11 @@ INTERNAL_LANGUAGE_C = src/lang_internal.c
 INTERNAL_LANGUAGE_H = include/lang_autogen.h
 LANG_COMPILER = lang_compiler.py
 
-languages: $(ENGLISH_TEMPLATE_YML) $(TRANSLATIONS_YML) $(ENGLISH_LNG) $(TRANSLATIONS_LNG) $(INTERNAL_LANGUAGE_C) $(INTERNAL_LANGUAGE_H)
+.PHONY: language-files
+languages: download_lng
+	$(MAKE) language-files
+
+language-files: $(ENGLISH_TEMPLATE_YML) $(TRANSLATIONS_YML) $(ENGLISH_LNG) $(TRANSLATIONS_LNG) $(INTERNAL_LANGUAGE_C) $(INTERNAL_LANGUAGE_H)
 
 download_lng:
 	./download_lng.sh
@@ -943,6 +949,15 @@ oplversion:
 ifdef PS2SDK
 include $(PS2SDK)/samples/Makefile.pref
 include $(PS2SDK)/samples/Makefile.eeglobal
+include build-config.mk
+
+EE_BUILD_CONFIG = $(EE_OBJS_DIR).build-config
+$(EE_BUILD_CONFIG): FORCE_BUILD_CHECK
+	$(call write-build-config,$(EE_CC) $(EE_CFLAGS) $(EE_INCS) $(EE_LINKFILE) $(EE_LDFLAGS) $(EXTRA_LDFLAGS) $(EE_LIBS) $(EE_OBJS) $(UDNL_OUT))
+
+$(filter %.o,$(EE_OBJS)) $(EE_BIN): $(EE_BUILD_CONFIG)
+$(addprefix $(EE_OBJS_DIR),$(FRONTEND_OBJS)): | $(INTERNAL_LANGUAGE_H)
+$(addprefix $(EE_ASM_DIR),udnl.c usbmass_bd.c IEEE1394_bd.c mx4sio_bd.c): $(EE_BUILD_CONFIG)
 endif
 
 -include $(EE_DEPS)
@@ -981,22 +996,19 @@ $(EE_OBJS_DIR)ts_cjson.o: | download_tailscale $(EE_OBJS_DIR)
 $(EE_OBJS_DIR)ts_qrcode.o: | download_tailscale $(EE_OBJS_DIR)
 	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) -c $(TS_DIR)/qrcode/c/qrcodegen.c -o $@
 
-TS_IOP_SOURCES = $(wildcard $(TS_DIR)/iop/*.[ch] $(TS_DIR)/iop/wg_compat/*.h) \
-	$(TS_DIR)/iop/Makefile $(TS_DIR)/iop/imports.lst $(TS_DIR)/peer.h include/sif_dma.h
-
 $(TS_TLS_LIB): $(TS_DIR)/iop/Makefile $(wildcard $(TS_DIR)/iop/wg_compat/*.h) | download_tailscale
 	$(MAKE) -C $(TS_DIR)/iop ../bearssl/build-iop/libbearssl.a
 
-$(TS_DIR)/iop/tailscale-menu.irx: $(TS_IOP_SOURCES) $(TS_TLS_LIB) | download_tailscale
+$(TS_DIR)/iop/tailscale-menu.irx: FORCE_BUILD_CHECK $(TS_TLS_LIB) | download_tailscale
 	$(MAKE) -C $(TS_DIR)/iop
 
-$(TS_DIR)/iop/tailscale-ingame.irx: $(TS_IOP_SOURCES) $(TS_TLS_LIB) | download_tailscale
+$(TS_DIR)/iop/tailscale-ingame.irx: FORCE_BUILD_CHECK $(TS_TLS_LIB) | download_tailscale
 	$(MAKE) -C $(TS_DIR)/iop TAILSCALE_LEGACY_IP=1
 
 $(EE_ASM_DIR)tailscale_menu.c: $(TS_DIR)/iop/tailscale-menu.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ tailscale_menu_irx
 
-$(TS_DIR)/unpack/unpack.irx: $(wildcard $(TS_DIR)/unpack/*.[ch]) $(TS_DIR)/unpack/Makefile $(TS_DIR)/unpack/imports.lst | download_tailscale
+$(TS_DIR)/unpack/unpack.irx: FORCE_BUILD_CHECK | download_tailscale
 	$(MAKE) -C $(TS_DIR)/unpack
 
 $(EE_ASM_DIR)tailscale_unpack.c: $(TS_DIR)/unpack/unpack.irx | $(EE_ASM_DIR)
