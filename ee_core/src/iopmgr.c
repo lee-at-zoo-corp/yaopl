@@ -218,6 +218,7 @@ static __attribute__((noinline, section(".text.ee_smb_boot"))) bool startEeSmb(c
             .netmask = config->eeTcpNetmask,
             .gateway = config->eeTcpGateway,
             .source_port = EE_TCP_LAN_FIRST_PORT + (cpu_ticks() / (EE_COUNT_TICKS_PER_SECOND / 1000u)) % EE_TCP_LAN_PORT_COUNT,
+            .receive_slots = config->useTailscale ? EE_TCP_TAILSCALE_RX_SLOTS : EE_TCP_LAN_RX_SLOTS,
             .manual = true,
             .pending = EeSmbPending,
             .service = EeSmbService,

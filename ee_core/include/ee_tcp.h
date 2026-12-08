@@ -10,6 +10,7 @@ typedef struct
     uint32_t netmask;
     uint32_t gateway;
     uint16_t source_port;
+    uint8_t receive_slots;
     bool manual;
     void *link_context;
     bool (*claim_link)(bool enable);

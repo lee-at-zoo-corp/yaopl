@@ -11,11 +11,13 @@
 #define EE_TCP_LAN_PORT_COUNT 32u
 #define EE_TCP_LAN_EXPORT 43
 #define OPL_EE_LAN_PS2IP_VERSION 0x0104
-#define EE_TCP_PACKET_SLOTS 8u
+#define EE_TCP_TX_SLOTS 8u
+#define EE_TCP_LAN_RX_SLOTS 32u
+#define EE_TCP_TAILSCALE_RX_SLOTS 8u
 #define EE_TCP_IOP_RAM_BYTES (2u * 1024 * 1024)
 #define EE_TCP_SECTION_ADDRESS 0x000C0000u
 // End of the network stack plus the EE SMB disc DMA buffers in ee_core/linkfile.
-#define EE_TCP_SECTION_END 0x000D1000u
+#define EE_TCP_SECTION_END 0x000D9000u
 
 typedef struct
 {
@@ -34,9 +36,16 @@ typedef struct
 
 typedef struct
 {
-    EeTcpPacket packets[EE_TCP_PACKET_SLOTS] __attribute__((aligned(64)));
+    EeTcpPacket packets[EE_TCP_TX_SLOTS] __attribute__((aligned(64)));
     EeTcpCredit credit __attribute__((aligned(64)));
-} EeTcpPacketRing;
+} EeTcpTxRing;
+
+typedef struct
+{
+    EeTcpPacket packets[EE_TCP_LAN_RX_SLOTS] __attribute__((aligned(64)));
+    // Both transports return transmit credits at this offset.
+    EeTcpCredit credit __attribute__((aligned(64)));
+} EeTcpRxRing;
 
 typedef struct
 {

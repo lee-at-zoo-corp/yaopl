@@ -27,7 +27,7 @@ static uint8_t stack[EE_TCP_STACK_BYTES] __attribute__((aligned(64)));
 #ifdef EE_SMB
 void *const ee_tcp_stack_top = stack + sizeof(stack);
 #endif
-static EeTcpPacketRing incoming;
+static EeTcpRxRing incoming;
 static EeTcpPacket outgoing __attribute__((aligned(64)));
 static EeTcpCredit receive_credit __attribute__((aligned(64)));
 // Leave unread datagrams in the ring until the application has consumed
@@ -96,7 +96,7 @@ static err_t sendIp(struct netif *interface, struct pbuf *packet, struct ip_addr
     (void)interface;
     (void)address;
     const volatile EeTcpCredit *credit = UNCACHED_SEG(&incoming.credit);
-    if (sent_packets - credit->sequence >= EE_TCP_PACKET_SLOTS ||
+    if (sent_packets - credit->sequence >= EE_TCP_TX_SLOTS ||
         packet->tot_len > sizeof(outgoing.data))
         return ERR_MEM;
 
@@ -108,7 +108,7 @@ static err_t sendIp(struct netif *interface, struct pbuf *packet, struct ip_addr
         offset += part->len;
     }
     outgoing.sequence = sent_packets + 1;
-    uint32_t target = remote_ring + (sent_packets % EE_TCP_PACKET_SLOTS) * sizeof(outgoing);
+    uint32_t target = remote_ring + (sent_packets % EE_TCP_TX_SLOTS) * sizeof(outgoing);
     if (!EeTcpDmaToIop(&outgoing, target, sizeof(outgoing)))
         return ERR_MEM;
     sent_packets++;
@@ -127,8 +127,8 @@ static bool pollTcp(void)
     if (config.poll_link != NULL)
         config.poll_link(config.link_context);
     unsigned int count = 0;
-    while (running && count < EE_TCP_PACKET_SLOTS && stream_packet == NULL) {
-        EeTcpPacket *packet = &incoming.packets[received_packets % EE_TCP_PACKET_SLOTS];
+    while (running && count < config.receive_slots && stream_packet == NULL) {
+        EeTcpPacket *packet = &incoming.packets[received_packets % config.receive_slots];
         const volatile EeTcpPacket *published = UNCACHED_SEG(packet);
         if (published->sequence != received_packets + 1)
             break;
@@ -155,7 +155,7 @@ static bool pollTcp(void)
 
     if (count != 0) {
         receive_credit.sequence = received_packets;
-        EeTcpDmaToIop(&receive_credit, remote_ring + offsetof(EeTcpPacketRing, credit), sizeof(receive_credit));
+        EeTcpDmaToIop(&receive_credit, remote_ring + offsetof(EeTcpTxRing, credit), sizeof(receive_credit));
     }
     const uint32_t now = cpu_ticks();
     if (now - timer_mark >= TCP_TMR_INTERVAL * EE_TICKS_PER_MS) {
@@ -308,7 +308,7 @@ int EeTcpReceive(void *data, unsigned int length)
     if (connection != NULL) {
         tcp_recved(connection, length);
         // Send the final ACK before waiting for another burst.
-        const volatile EeTcpPacket *next = UNCACHED_SEG(&incoming.packets[received_packets % EE_TCP_PACKET_SLOTS]);
+        const volatile EeTcpPacket *next = UNCACHED_SEG(&incoming.packets[received_packets % config.receive_slots]);
         if (stream_packet == NULL && next->sequence != received_packets + 1 &&
             (connection->flags & TF_ACK_DELAY)) {
             connection->flags &= ~TF_ACK_DELAY;
@@ -406,7 +406,8 @@ static bool startWorker(void)
 
 bool EeTcpStart(uint32_t iop_ring, const EeTcpConfig *settings)
 {
-    if (!EeTcpValidIopBuffer(iop_ring, sizeof(EeTcpPacketRing)))
+    if ((settings->receive_slots != EE_TCP_LAN_RX_SLOTS && settings->receive_slots != EE_TCP_TAILSCALE_RX_SLOTS) ||
+        !EeTcpValidIopBuffer(iop_ring, sizeof(EeTcpTxRing)))
         return false;
 
     EeTcpPause();

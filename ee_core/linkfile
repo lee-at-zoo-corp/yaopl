@@ -19,8 +19,8 @@ MEMORY {
 	/* Match OPL_MOD_STORAGE. The EE SMB loader needs a larger reset stack. */
 	modules	: ORIGIN = DEFINED(__ee_smb_boot) ? 0x00098000 : 0x00097800,
 	          LENGTH = DEFINED(__ee_smb_boot) ? 224K : 226K
-	/* EE SMB adds a 4 KiB disc DMA buffer above the 64 KiB network region. */
-	smb	: ORIGIN = 0x000C0000, LENGTH = DEFINED(__ee_smb_boot) ? 68K : 64K
+	/* The EE network region includes the 32-slot LAN ring. EE SMB adds 4 KiB for disc DMA. */
+	smb	: ORIGIN = 0x000C0000, LENGTH = DEFINED(__ee_smb_boot) ? 100K : 96K
 	ramD0	: ORIGIN = ORIGIN(smb) + LENGTH(smb), LENGTH = 0x00100000 - ORIGIN(ramD0)
 }
 
