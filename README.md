@@ -39,6 +39,24 @@ its own fixes and new devices.
 - Per-game compatibility modes, virtual memory cards (VMC), the PS2RD cheat engine, GSM video modes, pad
   emulation for DualShock 3 and 4, in-game reset, an NBD server for the HDD, themes and translations.
 
+## LAN SMB read throughput
+
+We timed 256 consecutive 32 KiB disc reads from the same ISO region on a Samba share in PCSX2 2.8.2.
+The first three rows are from five interleaved runs per build. The 32-slot build used the same workload
+in three follow-up runs. Timing began after login and file open.
+
+| SMB implementation | Median (KiB/s) | Observed range (KiB/s) |
+| --- | ---: | ---: |
+| Upstream OPL | 480.0 | 480.0–482.3 |
+| YAOPL default (IOP) | 480.0 | 479.9–480.9 |
+| YAOPL with `EE_SMB=1` (earlier 8-slot LAN ring) | 494.5 | 303.3–691.7 |
+| YAOPL with `EE_SMB=1` (32-slot LAN ring) | 1,171.4 | 1,010.1–1,179.8 |
+
+All builds used the same PS2SDK toolchain, YAOPL SMAP Ethernet driver for emulator compatibility, and TCP
+proxy with `TCP_NODELAY`. The OPL baseline used upstream's SMB and TCP/IP code. The 32-slot runs showed
+zero TCP retransmissions. [OPL source (`b3a21997`)](https://github.com/ps2homebrew/Open-PS2-Loader/commit/b3a2199795fe89ba7e2dd7b843354472dff2c3eb) ·
+[Earlier YAOPL source (`75992763`)](https://github.com/lee-at-zoo-corp/yaopl/commit/7599276383884fdb83d9d92ef31d16a66d1740a5)
+
 ## Download
 
 Every change to `master` is built and published as the nightly [`latest` pre-release](https://github.com/yaopl/yaopl/releases/tag/latest):

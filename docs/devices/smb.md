@@ -110,6 +110,7 @@ Build with `EE_SMB=1` to run SMB login, file open and close, and disc reads on t
 Emotion Engine from the first game-loader session. The EE serves the game executable
 and reboot image, then opens a new EE session after each IOP reset. It enables
 `EE_TCP=1` by default, with a 32 KiB receive window.
+The LAN adapter queues 32 received packets between the IOP and EE to absorb Ethernet bursts.
 The same SMB client can use the LAN with `TAILSCALE=0` or a tailnet with
 `TAILSCALE=1`. The menu keeps its existing SMB client. Games configured with
 virtual memory cards use the IOP SMB client for disc and memory-card access.

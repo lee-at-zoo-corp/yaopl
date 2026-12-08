@@ -5,6 +5,8 @@ Loader (OPL) before the fork.
 
 ## Unreleased
 
+- In builds with `EE_SMB=1`, LAN game reads use a 32-packet receive ring between the IOP and EE to reduce
+  packet loss during bursts. (1545189b)
 - Load games from an SMB share over Tailscale. Choose **Use Tailscale** in Network Settings and scan the QR
   code to sign in. YAOPL remembers the PS2's identity and can fall back to a DERP relay. (37c86c15, 8e293f4e)
 - Renew DHCP, reconnect to an SMB share, or set the SMB server by hostname in Network Settings. (37c86c15,
