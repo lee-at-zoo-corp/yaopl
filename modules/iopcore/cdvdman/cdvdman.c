@@ -266,12 +266,17 @@ static int ProbeZSO(u8 *buffer)
     if (DeviceReadSectors(0, buffer, 1) != SCECdErNO)
         return 0;
     probed = 1;
-    if (*(u32 *)buffer == ZSO_MAGIC && ziso_init((ZISO_header *)buffer, *(u32 *)(buffer + sizeof(ZISO_header))) == 0) { // initialize ZSO
-        // initialize cache
-        initCache();
-        // redirect sector reader
-        DeviceReadSectorsPtr = &DeviceReadSectorsCompressed;
+    if (*(u32 *)buffer == ZSO_MAGIC) {
+        if (ziso_init((ZISO_header *)buffer, *(u32 *)(buffer + sizeof(ZISO_header))) == 0) {
+            initCache();
+            DeviceReadSectorsPtr = &DeviceReadSectorsCompressed;
+        }
     }
+#ifdef SMB_DRIVER
+    else if (smb_init_read_ahead()) {
+        DeviceReadSectorsPtr = &smb_read_sectors_ahead;
+    }
+#endif
     return 1;
 }
 

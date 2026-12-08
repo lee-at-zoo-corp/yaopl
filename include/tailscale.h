@@ -22,8 +22,19 @@ TailscaleIdentityStatus tailscaleIdentityStatus(void);
 const char *tailscaleConnect(const uint8_t seed[32], bool (*show_login)(const char *url, unsigned int checks, const char *status),
                             void (*show_address_pending)(void));
 void tailscaleDisconnect(void);
-bool tailscaleSelectSmb(const uint8_t remote[4], uint16_t port);
-bool tailscaleSelectSmbHostname(const char *hostname, uint16_t port, uint8_t remote[4]);
+
+typedef enum {
+    TAILSCALE_SMB_READY,
+    TAILSCALE_SMB_CONTROL,
+    TAILSCALE_SMB_PEER,
+    TAILSCALE_SMB_TUNNEL,
+    TAILSCALE_SMB_WIREGUARD,
+} TailscaleSmbStatus;
+
+TailscaleSmbStatus tailscaleSelectSmb(const uint8_t remote[4], uint16_t port);
+TailscaleSmbStatus tailscaleSelectSmbHostname(const char *hostname, uint16_t port, uint8_t remote[4]);
+bool tailscaleRetrySmbOverDerp(const uint8_t remote[4], uint16_t port);
+bool tailscaleSmbReady(const uint8_t remote[4], uint16_t port);
 bool tailscaleGamePeer(TailscalePeer *peer);
 
 #endif

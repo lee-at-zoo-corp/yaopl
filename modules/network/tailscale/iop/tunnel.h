@@ -10,6 +10,7 @@
 #define TAILSCALE_MTU 1280
 
 bool tunnel_start(const TailscalePeer *config);
+bool tunnel_use_derp(void);
 void tunnel_stop(void);
 void tunnel_poll(void);
 bool tunnel_ready(void);

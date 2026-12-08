@@ -34,6 +34,7 @@ static volatile int status;
 static bool relaying;
 static bool relay_open;
 static bool relay_available;
+static bool direct_timed_out;
 static uint32_t path_started;
 static TailscaleEndpoint direct;
 static TailscaleEndpoint reflexive;
@@ -203,7 +204,7 @@ bool tunnel_start(const TailscalePeer *config)
     memcpy(direct.address, config->endpoint, sizeof(direct.address));
     if (direct.address[0] == 0 || is_tailnet_ip(direct.address))
         direct.port = 0;
-    if (direct.port != 0 || use_discovery)
+    if (!config->force_derp && (direct.port != 0 || use_discovery))
         socket_id = tunnel_udp_open();
     if ((socket_id < 0 || direct.port == 0) && !relay_available) {
         tunnel_stop();
@@ -216,6 +217,21 @@ bool tunnel_start(const TailscalePeer *config)
     last_send = path_started = wireguard_sys_now();
     last_handshake = last_send - REKEY_TIMEOUT * 1000u;
     last_probe = last_send - DISCO_PROBE_MS;
+    return true;
+}
+
+bool tunnel_use_derp(void)
+{
+    if (peer == NULL || relaying || !relay_available)
+        return false;
+
+    // A direct WireGuard handshake worked but SMB could not open a TCP
+    // connection. Close the UDP socket so discovery cannot switch back.
+    if (socket_id >= 0)
+        tunnel_udp_close(socket_id);
+    socket_id = -1;
+    start_relay();
+    last_handshake = path_started - REKEY_TIMEOUT * 1000u;
     return true;
 }
 
@@ -236,6 +252,7 @@ void tunnel_stop(void)
     direct = reflexive = (TailscaleEndpoint){0};
     use_discovery = direct_verified = advertised = probe_pending = false;
     relaying = relay_open = relay_available = false;
+    direct_timed_out = false;
     peer = NULL;
     crypto_zero(&connection, sizeof(connection));
     crypto_zero(&device, sizeof(device));
@@ -248,7 +265,10 @@ bool tunnel_ready(void)
 
 int tunnel_status(void)
 {
-    return status;
+    int ready = status;
+    if (ready == 0 && relaying && derp_ready())
+        return TAILSCALE_STATUS_DERP_CONNECTED;
+    return ready;
 }
 
 bool tunnel_enqueue(const void *packet, unsigned int length)
@@ -385,6 +405,9 @@ static void probe_direct(void)
     memcpy(ping, probe_txid, sizeof(probe_txid));
     memcpy(ping + sizeof(probe_txid), device.public_key, 32);
     probe_pending = send_discovery(DISCO_PING, ping, sizeof(ping), &direct);
+    const TailscaleEndpoint *alternate = &connection.alternate_endpoint;
+    if (!direct_verified && alternate->port != 0 && !same_endpoint(&direct, alternate))
+        probe_pending |= send_discovery(DISCO_PING, ping, sizeof(ping), alternate);
 }
 
 static void advertise_endpoint(void)
@@ -433,8 +456,11 @@ static bool receive_discovery(size_t length, const TailscaleEndpoint *source)
         direct = *source;
         direct_verified = true;
         disco_decode_endpoint(body + DISCO_TXID_SIZE, &reflexive);
-        if (relaying) {
+        // A discovery pong only proves UDP reachability. When direct WireGuard
+        // failed, give the relay time to complete its handshake before upgrading.
+        if (relaying && (!direct_timed_out || tunnel_ready())) {
             relaying = false;
+            direct_timed_out = false;
             path_started = wireguard_sys_now();
             if (tunnel_ready())
                 set_ready();
@@ -462,6 +488,7 @@ void tunnel_poll(void)
 
     if (!relaying && relay_available && !tunnel_ready() &&
         wireguard_sys_now() - path_started >= DIRECT_TIMEOUT_MS) {
+        direct_timed_out = true;
         direct_verified = !use_discovery;
         start_relay();
     }

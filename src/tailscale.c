@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/time.h>
 #include <time.h>
 #include <timer.h>
@@ -38,6 +39,7 @@ static const uint8_t coordination_public[TAILSCALE_NOISE_KEY_SIZE] = {
 
 static TailscaleControl control;
 static TailscalePeer selected_peer;
+static char selected_hostname[HTTP_CLIENT_DNS_NAME_MAX];
 static SifRpcClientData_t rpc __attribute__((aligned(64)));
 static TailscalePeer rpc_peer __attribute__((aligned(64)));
 static int rpc_result __attribute__((aligned(64)));
@@ -57,6 +59,8 @@ static const int login_wait_seconds = 5 * 60;
 static const int login_poll_seconds = 15;
 static const int login_probe_seconds = 8;
 static const int address_wait_seconds = 20;
+static const int direct_tunnel_wait_seconds = 6;
+static const unsigned int tunnel_poll_us = 50 * 1000;
 // Keep bulk reads below the PS2IP socket RPC's 1 KiB transfer limit.
 static const size_t socket_io_chunk = 512;
 static const unsigned int socket_poll_us = 50 * 1000;
@@ -324,8 +328,13 @@ static const char *open_control(struct in_addr *cached_ip)
         cached_ip = &ip;
     close_control();
     // Resolve on the IOP so the DNS reply contains IPv4 bytes across SIF.
-    if (cached_ip->s_addr == 0 && HttpResolveIPv4(TAILSCALE_CONTROL_HOST, (u8 *)&cached_ip->s_addr) != 0)
-        return "Could not resolve the Tailscale server. Check DNS.";
+    if (cached_ip->s_addr == 0) {
+        int result = HttpResolveIPv4(TAILSCALE_CONTROL_HOST, (u8 *)&cached_ip->s_addr);
+        if (result == -ENXIO)
+            return "Could not resolve the Tailscale server. Check DNS.";
+        if (result != 0)
+            return "The PS2 DNS resolver did not respond correctly.";
+    }
     tcp = connect_tcp(*cached_ip);
     if (tcp < 0)
         return "Could not reach the Tailscale server.";
@@ -341,7 +350,7 @@ static const char *open_control(struct in_addr *cached_ip)
         ethGetNetConfig(address, mask, gateway);
         derive(private_key, identity_seed, "YAOPL discovery v1", 0);
         x25519_base(public_key, private_key, 1);
-        tailscale_control_set_discovery(&control, public_key, address);
+        tailscale_control_set_discovery(&control, public_key, address, mask);
         tailscale_control_set_home_derp(&control, home_derp);
         crypto_zero(private_key, sizeof(private_key));
     }
@@ -371,12 +380,7 @@ static bool bind_iop(void)
         return true;
     if (sysLoadModuleBuffer(&tailscale_menu_irx, size_tailscale_menu_irx, 0, NULL) < 0)
         return false;
-    for (unsigned int i = 0; i < 100; i++) {
-        if (SifBindRpc(&rpc, TAILSCALE_RPC_ID, 0) >= 0 && rpc.server != NULL)
-            return true;
-        usleep(10000);
-    }
-    return false;
+    return sysBindRpc(&rpc, TAILSCALE_RPC_ID) == 0;
 }
 
 bool tailscaleActive(void)
@@ -412,6 +416,8 @@ static const char *register_node(struct in_addr *control_ip,
                 break;
             }
             if (open_control(control_ip) != NULL) {
+                // Resolve again on the next attempt if the cached endpoint stopped working.
+                control_ip->s_addr = 0;
                 sleep(1);
                 continue;
             }
@@ -535,6 +541,7 @@ void tailscaleDisconnect(void)
     crypto_zero(identity_seed, sizeof(identity_seed));
     crypto_zero(session_seed, sizeof(session_seed));
     crypto_zero(&selected_peer, sizeof(selected_peer));
+    selected_hostname[0] = '\0';
     unlock_session();
 }
 
@@ -549,57 +556,123 @@ static void resolve_relays(TailscalePeer *peer)
     }
 }
 
-static bool publish_home_derp(const TailscalePeer *peer)
+static TailscaleRouteStatus lookup_smb_route(const uint8_t remote[4], const char *hostname,
+                                             uint16_t preferred_derp, TailscalePeer *peer)
 {
-    if (peer->derp_region == 0 || peer->derp_region == home_derp)
-        return true;
+    tailscale_control_set_home_derp(&control, preferred_derp);
+    TailscaleRouteStatus result = tailscale_control_route(&control, node_public, remote, hostname, peer);
+    if (result != TAILSCALE_ROUTE_UNAVAILABLE || control.authorized || open_control(NULL) != NULL)
+        return result;
 
-    // Announce the region only when DERP is working. The SMB peer then has
-    // an explicit route back to us when the game recreates the connection.
-    tailscale_control_set_home_derp(&control, peer->derp_region);
-    TailscalePeer current = {.smb_port = peer->smb_port};
-    bool valid = tailscale_control_route(&control, node_public, peer->remote, NULL, &current) &&
-                 memcmp(peer->peer_public, current.peer_public, sizeof(peer->peer_public)) == 0 &&
-                 memcmp(peer->peer_disco, current.peer_disco, sizeof(peer->peer_disco)) == 0;
-    if (valid)
-        home_derp = peer->derp_region;
-    crypto_zero(&current, sizeof(current));
-    return valid;
+    char url[TAILSCALE_LOGIN_URL_SIZE];
+    TailscaleRegistration registration = tailscale_control_register(&control, node_public, NULL, url);
+    crypto_zero(url, sizeof(url));
+    switch (registration) {
+        case TAILSCALE_REGISTRATION_AUTHORIZED:
+            tailscale_control_set_home_derp(&control, preferred_derp);
+            return tailscale_control_route(&control, node_public, remote, hostname, peer);
+        case TAILSCALE_REGISTRATION_DENIED:
+        case TAILSCALE_REGISTRATION_EXPIRED:
+        case TAILSCALE_REGISTRATION_LOGIN:
+            return TAILSCALE_ROUTE_REJECTED;
+        default:
+            return TAILSCALE_ROUTE_UNAVAILABLE;
+    }
 }
 
-static bool select_smb(const uint8_t remote[4], const char *hostname, uint16_t port, uint8_t resolved[4])
+static TailscaleRouteStatus publish_home_derp(const TailscalePeer *peer)
 {
+    if (peer->derp_region == 0 || peer->derp_region == home_derp)
+        return TAILSCALE_ROUTE_FOUND;
+
+    // Announce the region when DERP authenticates so the SMB peer has a
+    // return route for WireGuard handshakes as well as game traffic.
+    TailscalePeer current = {.smb_port = peer->smb_port};
+    TailscaleRouteStatus result = lookup_smb_route(peer->remote, NULL, peer->derp_region, &current);
+    if (result == TAILSCALE_ROUTE_FOUND) {
+        if (memcmp(peer->peer_public, current.peer_public, sizeof(peer->peer_public)) == 0 &&
+            memcmp(peer->peer_disco, current.peer_disco, sizeof(peer->peer_disco)) == 0)
+            home_derp = peer->derp_region;
+        else
+            result = TAILSCALE_ROUTE_REJECTED;
+    }
+    crypto_zero(&current, sizeof(current));
+    return result;
+}
+
+static bool selected_smb_address_matches(const uint8_t remote[4], uint16_t port)
+{
+    return peer_ready && port == selected_peer.smb_port &&
+           memcmp(selected_peer.remote, remote, sizeof(selected_peer.remote)) == 0;
+}
+
+static bool selected_smb_request_matches(const uint8_t remote[4], const char *hostname, uint16_t port)
+{
+    if (!hostname)
+        return selected_smb_address_matches(remote, port);
+    return peer_ready && port == selected_peer.smb_port && selected_hostname[0] != '\0' &&
+           strcasecmp(hostname, selected_hostname) == 0;
+}
+
+static int wait_for_tunnel(const TailscalePeer *peer, int seconds, TailscaleRouteStatus *route)
+{
+    uint64_t deadline = GetTimerSystemTime() + Sec2TimerBusClock(seconds);
+    bool relay_connected = false;
+    do {
+        int status = call_iop(TAILSCALE_RPC_STATUS, NULL);
+        if (!relay_connected && (status == TAILSCALE_STATUS_DERP_CONNECTED || status == TAILSCALE_STATUS_DERP)) {
+            relay_connected = true;
+            *route = publish_home_derp(peer);
+            if (*route == TAILSCALE_ROUTE_REJECTED)
+                return 0;
+        }
+        if (status > 0)
+            return status;
+        usleep(tunnel_poll_us);
+    } while (GetTimerSystemTime() < deadline);
+    return relay_connected ? TAILSCALE_STATUS_DERP_CONNECTED : 0;
+}
+
+static TailscaleSmbStatus select_smb(const uint8_t remote[4], const char *hostname, uint16_t port, uint8_t resolved[4])
+{
+    if (hostname && (hostname[0] == '\0' || strlen(hostname) >= sizeof(selected_hostname)))
+        return TAILSCALE_SMB_PEER;
     if (!lock_session())
-        return false;
+        return TAILSCALE_SMB_CONTROL;
     if (!active) {
         unlock_session();
-        return false;
+        return TAILSCALE_SMB_CONTROL;
     }
+
     TailscalePeer peer = {.smb_port = port};
-    bool found = tailscale_control_route(&control, node_public, remote, hostname, &peer);
-    if (!found && !control.authorized && open_control(NULL) == NULL) {
-        char url[TAILSCALE_LOGIN_URL_SIZE];
-        found = tailscale_control_register(&control, node_public, NULL, url) == TAILSCALE_REGISTRATION_AUTHORIZED &&
-                tailscale_control_route(&control, node_public, remote, hostname, &peer);
-        crypto_zero(url, sizeof(url));
+    TailscaleSmbStatus result;
+    TailscaleRouteStatus route = lookup_smb_route(remote, hostname, home_derp, &peer);
+    if (route == TAILSCALE_ROUTE_UNAVAILABLE) {
+        // An unreachable control plane says nothing about the existing data path.
+        bool cached_ready = selected_smb_request_matches(remote, hostname, port) &&
+                            call_iop(TAILSCALE_RPC_STATUS, NULL) > 0;
+        result = cached_ready ? TAILSCALE_SMB_READY : TAILSCALE_SMB_CONTROL;
+        goto done;
     }
-    bool same_server = peer_ready && port == selected_peer.smb_port &&
-                       memcmp(selected_peer.remote, peer.remote, sizeof(peer.remote)) == 0;
-    if (found && same_server &&
+
+    if (route == TAILSCALE_ROUTE_FOUND && selected_smb_address_matches(peer.remote, port) &&
         memcmp(peer.peer_public, selected_peer.peer_public, sizeof(peer.peer_public)) == 0 &&
         memcmp(peer.peer_disco, selected_peer.peer_disco, sizeof(peer.peer_disco)) == 0) {
         int status = call_iop(TAILSCALE_RPC_STATUS, NULL);
-        if (status > 0 && (status != TAILSCALE_STATUS_DERP || publish_home_derp(&peer))) {
-            if (resolved != NULL)
-                memcpy(resolved, peer.remote, sizeof(peer.remote));
-            crypto_zero(&peer, sizeof(peer));
-            unlock_session();
-            return true;
+        if (status > 0) {
+            if (status == TAILSCALE_STATUS_DERP)
+                route = publish_home_derp(&peer);
+            if (route != TAILSCALE_ROUTE_REJECTED) {
+                result = TAILSCALE_SMB_READY;
+                goto remember_target;
+            }
         }
     }
 
     peer_ready = false;
-    if (found && bind_iop()) {
+    selected_hostname[0] = '\0';
+    int status = 0;
+    if (route == TAILSCALE_ROUTE_FOUND && bind_iop()) {
         resolve_relays(&peer);
         derive(peer.node_private, identity_seed, "YAOPL node v1", 0);
         derive(peer.disco_private, identity_seed, "YAOPL discovery v1", 0);
@@ -607,39 +680,82 @@ static bool select_smb(const uint8_t remote[4], const char *hostname, uint16_t p
         derive(peer.random_seed, session_seed, "YAOPL menu WireGuard v1", ++serial);
         peer.unix_time = time(NULL);
         if (call_iop(TAILSCALE_RPC_START, &peer) == 0) {
-            unsigned int attempts = (peer.relays[0].port || peer.relays[1].port) ? 480 : 120;
-            for (unsigned int i = 0; i < attempts; i++) {
-                int status = call_iop(TAILSCALE_RPC_STATUS, NULL);
-                if (status > 0) {
-                    if (status == TAILSCALE_STATUS_DERP && !publish_home_derp(&peer))
-                        break;
-                    peer.prefer_derp = status == TAILSCALE_STATUS_DERP;
-                    selected_peer = peer;
-                    peer_ready = true;
-                    break;
-                }
-                usleep(50000);
+            bool has_relay = peer.relays[0].port != 0 || peer.relays[1].port != 0;
+            int wait_seconds = has_relay ? TAILSCALE_DERP_TUNNEL_TIMEOUT_SECONDS : direct_tunnel_wait_seconds;
+            status = wait_for_tunnel(&peer, wait_seconds, &route);
+            if (status > 0) {
+                peer.prefer_derp = status == TAILSCALE_STATUS_DERP;
+                selected_peer = peer;
+                peer_ready = true;
             }
         }
     }
     if (!peer_ready && rpc.server != NULL)
         call_iop(TAILSCALE_RPC_STOP, NULL);
-    bool ready = peer_ready;
-    if (ready && resolved != NULL)
-        memcpy(resolved, peer.remote, sizeof(peer.remote));
+    if (peer_ready)
+        result = TAILSCALE_SMB_READY;
+    else if (route == TAILSCALE_ROUTE_REJECTED)
+        result = TAILSCALE_SMB_PEER;
+    else if (status == TAILSCALE_STATUS_DERP_CONNECTED)
+        result = TAILSCALE_SMB_WIREGUARD;
+    else if (route == TAILSCALE_ROUTE_UNAVAILABLE)
+        result = TAILSCALE_SMB_CONTROL;
+    else
+        result = TAILSCALE_SMB_TUNNEL;
+
+remember_target:
+    if (result == TAILSCALE_SMB_READY)
+        strcpy(selected_hostname, hostname ? hostname : "");
+
+done:
+    if (result == TAILSCALE_SMB_READY && resolved != NULL)
+        memcpy(resolved, selected_peer.remote, sizeof(selected_peer.remote));
     crypto_zero(&peer, sizeof(peer));
     unlock_session();
-    return ready;
+    return result;
 }
 
-bool tailscaleSelectSmb(const uint8_t remote[4], uint16_t port)
+TailscaleSmbStatus tailscaleSelectSmb(const uint8_t remote[4], uint16_t port)
 {
     return select_smb(remote, NULL, port, NULL);
 }
 
-bool tailscaleSelectSmbHostname(const char *hostname, uint16_t port, uint8_t remote[4])
+TailscaleSmbStatus tailscaleSelectSmbHostname(const char *hostname, uint16_t port, uint8_t remote[4])
 {
     return select_smb(NULL, hostname, port, remote);
+}
+
+bool tailscaleRetrySmbOverDerp(const uint8_t remote[4], uint16_t port)
+{
+    if (!lock_session())
+        return false;
+
+    bool ready = false;
+    if (active && selected_smb_address_matches(remote, port) &&
+        call_iop(TAILSCALE_RPC_USE_DERP, NULL) == 0) {
+        // A temporary map outage can leave an already authenticated peer usable.
+        TailscaleRouteStatus route = TAILSCALE_ROUTE_FOUND;
+        ready = wait_for_tunnel(&selected_peer, TAILSCALE_DERP_TUNNEL_TIMEOUT_SECONDS, &route) == TAILSCALE_STATUS_DERP;
+        if (ready) {
+            selected_peer.force_derp = true;
+            selected_peer.prefer_derp = true;
+        } else {
+            call_iop(TAILSCALE_RPC_STOP, NULL);
+            peer_ready = false;
+        }
+    }
+    unlock_session();
+    return ready;
+}
+
+bool tailscaleSmbReady(const uint8_t remote[4], uint16_t port)
+{
+    if (!lock_session())
+        return false;
+    bool ready = active && selected_smb_address_matches(remote, port) &&
+                 call_iop(TAILSCALE_RPC_STATUS, NULL) > 0;
+    unlock_session();
+    return ready;
 }
 
 bool tailscaleGamePeer(TailscalePeer *peer)

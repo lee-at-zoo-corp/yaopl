@@ -1,6 +1,7 @@
 #ifndef __SYSTEM_H
 #define __SYSTEM_H
 
+#include <sifrpc.h>
 #include "include/mcemu.h"
 
 #define SYS_LOAD_MC_MODULES   0x01
@@ -22,6 +23,7 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
 
 int sysExecElf(const char *path);
 int sysLoadModuleBuffer(void *buffer, int size, int argc, char *argv);
+int sysBindRpc(SifRpcClientData_t *client, unsigned int service);
 int sysCheckMC(void);
 int sysCheckVMC(const char *prefix, const char *sep, char *name, int createSize, vmc_superblock_t *vmc_superblock);
 

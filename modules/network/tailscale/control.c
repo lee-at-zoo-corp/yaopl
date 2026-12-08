@@ -34,6 +34,7 @@ typedef enum {
     H2_STATUS_UNKNOWN,
     H2_STATUS_OK,
     H2_STATUS_ERROR,
+    H2_STATUS_TEMPORARY_ERROR,
 } H2ResponseStatus;
 
 static bool transfer_all(TailscaleStream *stream, void *buffer, size_t length, bool writing)
@@ -291,26 +292,43 @@ static H2ResponseStatus response_status(const uint8_t *headers, size_t length, u
         return H2_STATUS_UNKNOWN;
 
     const uint8_t first_status_index = 8; // RFC 7541 static table starts :status at 200.
-    const uint8_t last_status_index = 14;
+    const uint8_t server_error_index = 14; // The last indexed status is 500.
     uint8_t field = headers[offset++];
     if (field & 0x80) {
         unsigned int index = field & 0x7f;
-        if (index >= first_status_index && index <= last_status_index)
+        if (index == server_error_index)
+            return H2_STATUS_TEMPORARY_ERROR;
+        if (index >= first_status_index && index < server_error_index)
             return index == first_status_index ? H2_STATUS_OK : H2_STATUS_ERROR;
         return H2_STATUS_UNKNOWN;
     }
 
     unsigned int name = field & ((field & 0x40) ? 0x3f : 0x0f);
-    if (name < first_status_index || name > last_status_index || offset >= length)
+    if (name < first_status_index || name > server_error_index || offset >= length)
         return H2_STATUS_UNKNOWN;
     static const uint8_t literal_200[] = {3, '2', '0', '0'};
     static const uint8_t huffman_200[] = {0x82, 0x10, 0x01};
     if ((length - offset >= sizeof(literal_200) && !memcmp(headers + offset, literal_200, sizeof(literal_200))) ||
         (length - offset >= sizeof(huffman_200) && !memcmp(headers + offset, huffman_200, sizeof(huffman_200))))
         return H2_STATUS_OK;
-    if (length - offset > (headers[offset] & 0x7f))
-        return H2_STATUS_ERROR;
-    return H2_STATUS_UNKNOWN;
+    static const uint8_t literal_429[] = {3, '4', '2', '9'};
+    static const uint8_t huffman_429[] = {0x83, 0x68, 0x4f, 0xff};
+    if ((length - offset >= sizeof(literal_429) && !memcmp(headers + offset, literal_429, sizeof(literal_429))) ||
+        (length - offset >= sizeof(huffman_429) && !memcmp(headers + offset, huffman_429, sizeof(huffman_429))))
+        return H2_STATUS_TEMPORARY_ERROR;
+    uint8_t string = headers[offset++];
+    size_t size = string & 0x7f;
+    if (size == 0 || size > length - offset)
+        return H2_STATUS_UNKNOWN;
+    if (string & 0x80) {
+        // RFC 7541 Appendix B encodes the digit '5' as 011011.
+        const uint8_t huffman_digit_5 = 0x1b;
+        if ((size == 2 || size == 3) && (headers[offset] >> 2) == huffman_digit_5)
+            return H2_STATUS_TEMPORARY_ERROR;
+    } else if (size == 3 && headers[offset] == '5') {
+        return H2_STATUS_TEMPORARY_ERROR;
+    }
+    return H2_STATUS_ERROR;
 }
 
 static bool read_response(TailscaleControl *control, char *body, size_t capacity, size_t *written, bool first_map,
@@ -417,10 +435,12 @@ static void encode_key(char *text, const char *prefix, const uint8_t public_key[
     text[length + 64] = '\0';
 }
 
-void tailscale_control_set_discovery(TailscaleControl *control, const uint8_t public_key[32], const uint8_t underlay[4])
+void tailscale_control_set_discovery(TailscaleControl *control, const uint8_t public_key[32],
+                                    const uint8_t underlay[4], const uint8_t underlay_mask[4])
 {
     memcpy(control->disco_public, public_key, sizeof(control->disco_public));
     memcpy(control->underlay, underlay, sizeof(control->underlay));
+    memcpy(control->underlay_mask, underlay_mask, sizeof(control->underlay_mask));
 }
 
 void tailscale_control_set_home_derp(TailscaleControl *control, uint16_t region)
@@ -557,12 +577,13 @@ TailscaleRegistration tailscale_control_register(TailscaleControl *control, cons
     cJSON_free(request);
 
     TailscaleRegistration result = TAILSCALE_REGISTRATION_ERROR;
-    if (read_ok && status != H2_STATUS_ERROR && memchr(body, '\0', length) == NULL) {
+    if (read_ok && (status == H2_STATUS_OK || status == H2_STATUS_UNKNOWN) &&
+        memchr(body, '\0', length) == NULL) {
         result = parse_registration(body, followup != NULL, status, login_url);
         control->authorized = result == TAILSCALE_REGISTRATION_AUTHORIZED;
     } else {
         tailscale_control_close(control);
-        result = TAILSCALE_REGISTRATION_RETRY;
+        result = status == H2_STATUS_ERROR ? TAILSCALE_REGISTRATION_DENIED : TAILSCALE_REGISTRATION_RETRY;
     }
 
     free(body);
@@ -706,25 +727,54 @@ static unsigned int parse_port(const char *text)
     return *text == '\0' && port <= 65535 ? port : 0;
 }
 
-static bool node_endpoint(const cJSON *node, TailscalePeer *peer)
+static bool endpoint_on_lan(const TailscaleControl *control, const uint8_t address[4])
+{
+    if (control == NULL || control->underlay[0] == 0)
+        return false;
+
+    bool has_mask = false;
+    for (unsigned int i = 0; i < sizeof(control->underlay); i++) {
+        uint8_t mask = control->underlay_mask[i];
+        if ((address[i] & mask) != (control->underlay[i] & mask))
+            return false;
+        has_mask |= mask != 0;
+    }
+    return has_mask;
+}
+
+static bool node_endpoint(const cJSON *node, const TailscaleControl *control, TailscalePeer *peer)
 {
     const cJSON *endpoints = cJSON_GetObjectItemCaseSensitive(node, "Endpoints");
     const cJSON *entry;
+    bool found = false;
 
     cJSON_ArrayForEach(entry, endpoints)
     {
         uint8_t address[4];
         const char *text = cJSON_IsString(entry) ? parse_ipv4(entry->valuestring, ':', address) : NULL;
-        if (text == NULL || (address[0] == 100 && (address[1] & 0xc0) == 64))
+        if (text == NULL || address[0] == 0 || (address[0] == 100 && (address[1] & 0xc0) == 64))
             continue;
         unsigned int port = parse_port(text);
-        if (port != 0) {
-            memcpy(peer->endpoint, address, 4);
-            peer->endpoint_port = port;
-            return true;
+        if (port == 0)
+            continue;
+
+        bool on_lan = endpoint_on_lan(control, address);
+        if (found && !on_lan)
+            continue;
+
+        // Peers on different LANs can share a subnet. Keep the original
+        // endpoint as a second discovery candidate when preferring a LAN IP.
+        if (found) {
+            memcpy(peer->alternate_endpoint.address, peer->endpoint, sizeof(peer->endpoint));
+            peer->alternate_endpoint.port = peer->endpoint_port;
         }
+        memcpy(peer->endpoint, address, sizeof(peer->endpoint));
+        peer->endpoint_port = port;
+        found = true;
+        if (on_lan)
+            return true;
     }
-    return false;
+    return found;
 }
 
 static bool copy_relay_name(const cJSON *value, char *out, size_t capacity)
@@ -837,15 +887,21 @@ static const cJSON *named_peer(const cJSON *nodes, const cJSON *self, const char
     return match;
 }
 
-static bool map_route(const uint8_t *response, size_t length, const uint8_t remote[4],
-                      const char *hostname, TailscalePeer *peer)
+static TailscaleRouteStatus map_route(const uint8_t *response, size_t length, const uint8_t remote[4],
+                                      const char *hostname, const TailscaleControl *control, TailscalePeer *peer)
 {
     cJSON *root = parse_map(response, length);
     if (root == NULL)
-        return false;
+        return TAILSCALE_ROUTE_UNAVAILABLE;
     bool found = false;
     const cJSON *self = cJSON_GetObjectItemCaseSensitive(root, "Node");
-    if (!tailnet_lock_enabled(root) && peer_allowed(self) && node_ipv4(self, NULL, peer->local)) {
+    const bool locked = tailnet_lock_enabled(root);
+    if (!locked && (!cJSON_IsObject(self) || cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "KeepAlive")))) {
+        cJSON_Delete(root);
+        return TAILSCALE_ROUTE_UNAVAILABLE;
+    }
+    if (!locked && !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(self, "MachineAuthorized")) &&
+        peer_allowed(self) && node_ipv4(self, NULL, peer->local)) {
         const cJSON *nodes = cJSON_GetObjectItemCaseSensitive(root, "Peers");
         const cJSON *node;
         if (hostname) {
@@ -861,22 +917,23 @@ static bool map_route(const uint8_t *response, size_t length, const uint8_t remo
         }
         if (node && peer_allowed(node) && node_key(node, "Key", "nodekey:", peer->peer_public)) {
             bool discovery = node_key(node, "DiscoKey", "discokey:", peer->peer_disco);
-            bool direct = node_endpoint(node, peer);
+            bool direct = node_endpoint(node, discovery ? control : NULL, peer);
             bool relay = discovery && node_relays(root, node, peer);
             found = discovery ? direct || relay :
                                 direct && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(node, "IsWireGuardOnly"));
         }
     }
     cJSON_Delete(root);
-    return found;
+    return found ? TAILSCALE_ROUTE_FOUND : TAILSCALE_ROUTE_REJECTED;
 }
 
 bool tailscale_map_route(const uint8_t *response, size_t length, const uint8_t remote[4], TailscalePeer *peer)
 {
-    return map_route(response, length, remote, NULL, peer);
+    return map_route(response, length, remote, NULL, NULL, peer) == TAILSCALE_ROUTE_FOUND;
 }
 
-static char *get_map(TailscaleControl *control, const uint8_t *node_public, size_t *length, bool read_only)
+static char *get_map(TailscaleControl *control, const uint8_t *node_public, size_t *length, bool read_only,
+                     H2ResponseStatus *status)
 {
     if ((!control->authorized && !read_only) || control->stream_id >= 0x7ffffffd)
         return NULL;
@@ -890,7 +947,7 @@ static char *get_map(TailscaleControl *control, const uint8_t *node_public, size
 
     control->stream_id = control->stream_id == 0 ? 1 : control->stream_id + 2;
     bool result = write_request(control, "/machine/map", request, node_public) &&
-                  read_response(control, body, MAP_BODY_LIMIT, length, true, NULL);
+                  read_response(control, body, MAP_BODY_LIMIT, length, true, status);
     cJSON_free(request);
     if (!result) {
         tailscale_control_close(control);
@@ -903,7 +960,7 @@ static char *get_map(TailscaleControl *control, const uint8_t *node_public, size
 bool tailscale_control_ipv4(TailscaleControl *control, const uint8_t *node_public, uint8_t address[4])
 {
     size_t length;
-    char *body = get_map(control, node_public, &length, false);
+    char *body = get_map(control, node_public, &length, false, NULL);
     if (body == NULL)
         return false;
     bool valid = tailscale_map_ipv4((const uint8_t *)body, length, address);
@@ -914,7 +971,7 @@ bool tailscale_control_ipv4(TailscaleControl *control, const uint8_t *node_publi
 bool tailscale_control_probe_ipv4(TailscaleControl *control, const uint8_t *node_public, uint8_t address[4])
 {
     size_t length;
-    char *body = get_map(control, node_public, &length, true);
+    char *body = get_map(control, node_public, &length, true, NULL);
     if (body == NULL)
         return false;
     bool valid = map_ipv4((const uint8_t *)body, length, node_public, address);
@@ -924,16 +981,19 @@ bool tailscale_control_probe_ipv4(TailscaleControl *control, const uint8_t *node
     return valid;
 }
 
-bool tailscale_control_route(TailscaleControl *control, const uint8_t *node_public,
-                             const uint8_t remote[4], const char *hostname, TailscalePeer *peer)
+TailscaleRouteStatus tailscale_control_route(TailscaleControl *control, const uint8_t *node_public,
+                                            const uint8_t remote[4], const char *hostname, TailscalePeer *peer)
 {
     size_t length;
-    char *body = get_map(control, node_public, &length, false);
-    if (body == NULL)
-        return false;
-    bool valid = map_route((const uint8_t *)body, length, remote, hostname, peer);
+    H2ResponseStatus status = H2_STATUS_UNKNOWN;
+    char *body = get_map(control, node_public, &length, false, &status);
+    TailscaleRouteStatus result = TAILSCALE_ROUTE_UNAVAILABLE;
+    if (status == H2_STATUS_ERROR)
+        result = TAILSCALE_ROUTE_REJECTED;
+    else if (status != H2_STATUS_TEMPORARY_ERROR && body != NULL)
+        result = map_route((const uint8_t *)body, length, remote, hostname, control, peer);
     free(body);
-    return valid;
+    return result;
 }
 
 void tailscale_control_close(TailscaleControl *control)

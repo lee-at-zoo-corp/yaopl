@@ -46,6 +46,9 @@ asm/*.c
 # 3rd party
 #
 *modules/network/lwNBD
+/modules/network/smbman/ps2sdk/
+/modules/network/smbman/obj/
+!/modules/network/smbman/smb-sockets.patch
 *thirdparty/clang-format-lint-action
 
 # language

@@ -1,0 +1,115 @@
+--- a/smb.c
++++ b/smb.c
+@@ -113,31 +113,41 @@
+ //-------------------------------------------------------------------------
+ static int OpenTCPSession(struct in_addr dst_IP, u16 dst_port, int *sock)
+ {
+-    int sck, ret, opt;
++    enum { SMB_CONNECT_TIMEOUT_MS = 5000 };
++    int sck, opt = 1;
+     struct sockaddr_in sock_addr;
+
+     *sock = -1;
+-
+-    // Creating socket
+     sck = lwip_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP);
+     if (sck < 0)
+         return -1;
+
+-    *sock = sck;
+-
+-    opt = 1;
+     lwip_setsockopt(sck, IPPROTO_TCP, TCP_NODELAY, (char *)&opt, sizeof(opt));
++    if (lwip_fcntl(sck, F_SETFL, O_NONBLOCK) < 0)
++        goto failed;
+
+     memset(&sock_addr, 0, sizeof(sock_addr));
+     sock_addr.sin_addr   = dst_IP;
+     sock_addr.sin_family = AF_INET;
+     sock_addr.sin_port   = htons(dst_port);
+
+-    ret = lwip_connect(sck, (struct sockaddr *)&sock_addr, sizeof(sock_addr));
+-    if (ret < 0)
+-        return -2;
+-
++    if (lwip_connect(sck, (struct sockaddr *)&sock_addr, sizeof(sock_addr)) < 0) {
++        struct pollfd ready = {.fd = sck, .events = POLLOUT | POLLPRI};
++        int error;
++        socklen_t length = sizeof(error);
++        if (sck >= FD_SETSIZE || poll(&ready, 1, SMB_CONNECT_TIMEOUT_MS) <= 0 ||
++            lwip_getsockopt(sck, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error != 0)
++            goto failed;
++    }
++
++    if (lwip_fcntl(sck, F_SETFL, 0) < 0)
++        goto failed;
++    *sock = sck;
+     return 0;
++
++failed:
++    lwip_close(sck);
++    return -2;
+ }
+
+ //-------------------------------------------------------------------------
+@@ -1572,15 +1582,8 @@
+ //-------------------------------------------------------------------------
+ int smb_Disconnect(void)
+ {
+-    char dummy;
+-
+     if (main_socket != -1) {
+-        // Ensure that all data has been received by the other side before closing.
+-        shutdown(main_socket, SHUT_WR);
+-        // Wait for the remote end to close the socket, which shall happen after all sent data has been received.
+-        while (recv(main_socket, &dummy, sizeof(dummy), 0) > 0)
+-            ;
+-
++        // Close locally even if the server can no longer send its TCP FIN.
+         lwip_close(main_socket);
+         main_socket = -1;
+     }
+--- a/smb_fio.c
++++ b/smb_fio.c
+@@ -933,8 +933,10 @@
+ {
+     int r;
+
+-    if (UID == -1)
+-        return -ENOTCONN;
++    if (UID == -1) {
++        smb_Disconnect();
++        return -ENOTCONN;
++    }
+
+     if (TID != -1) {
+         smb_closeAll();
+@@ -943,16 +945,13 @@
+     }
+
+     r = smb_LogOffAndX(UID);
+-    if (r < 0)
+-        return r;
+-
+     UID = -1;
+
+     keepalive_lock();
+
+     smb_Disconnect();
+
+-    return 0;
++    return r < 0 ? r : 0;
+ }
+
+ //--------------------------------------------------------------
+--- a/imports.lst
++++ b/imports.lst
+@@ -13,6 +13,8 @@
+ I_lwip_select
+ I_inet_addr
+ I_lwip_setsockopt
++I_lwip_getsockopt
++I_lwip_fcntl
+ ps2ip_IMPORTS_end
+
+ intrman_IMPORTS_start

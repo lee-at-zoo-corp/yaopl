@@ -8,3 +8,8 @@ void DeviceUnmount(void); // Called when OPL is shutting down.
 void DeviceStop(void);    // Called before the PS2 is to be shut down.
 
 int DeviceReadSectors(u64 lsn, void *buffer, unsigned int sectors);
+
+#ifdef SMB_DRIVER
+int smb_init_read_ahead(void);
+int smb_read_sectors_ahead(u64 lsn, void *buffer, unsigned int sectors);
+#endif

@@ -150,7 +150,7 @@ void tunnel_receive_ip(const void *packet, size_t length)
 {
     if (!interface_added)
         return;
-    struct pbuf *payload = pbuf_alloc(PBUF_RAW, length, PBUF_RAM);
+    struct pbuf *payload = pbuf_alloc(TUNNEL_PBUF_RAW, length, TUNNEL_PBUF_RAM);
     if (payload == NULL)
         return;
     memcpy(payload->payload, packet, length);
@@ -180,6 +180,8 @@ static void worker(void *unused)
                 tunnel_stop();
                 if (!set_route(false))
                     result = -1;
+            } else if (command == TAILSCALE_RPC_USE_DERP && !tunnel_use_derp()) {
+                result = -1;
             }
             pending = 0;
             memset(&pending_peer, 0, sizeof(pending_peer));
@@ -196,7 +198,7 @@ static void *rpc_handler(int command, void *data, int size)
     if (command == TAILSCALE_RPC_STATUS) {
         *reply = tunnel_status();
     } else if ((command == TAILSCALE_RPC_START && size == sizeof(pending_peer)) ||
-               (command == TAILSCALE_RPC_STOP && size == 0)) {
+               ((command == TAILSCALE_RPC_STOP || command == TAILSCALE_RPC_USE_DERP) && size == 0)) {
         if (command == TAILSCALE_RPC_START)
             memcpy(&pending_peer, data, sizeof(pending_peer));
         pending = command;

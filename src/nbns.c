@@ -1,21 +1,17 @@
 #include <string.h>
+#include <errno.h>
 #include <kernel.h>
 #include <sifrpc.h>
 
 #include "nbns.h"
-#include "ioman.h"
+#include "include/system.h"
 
 static SifRpcClientData_t SifRpcClient;
 static char RpcBuffer[64] ALIGNED(64);
 
 int nbnsInit(void)
 {
-    while (SifBindRpc(&SifRpcClient, 0x00001B13, 0) < 0 || SifRpcClient.server == NULL) {
-        LOG("libnbns: bind failed\n");
-        nopdelay();
-    }
-
-    return 0;
+    return SifRpcClient.server != NULL ? 0 : sysBindRpc(&SifRpcClient, 0x00001B13);
 }
 
 void nbnsDeinit(void)
@@ -25,6 +21,9 @@ void nbnsDeinit(void)
 
 int nbnsFindName(const char *name, unsigned char *ip_address)
 {
+    if (SifRpcClient.server == NULL)
+        return -ENODEV;
+
     int result;
 
     strncpy(RpcBuffer, name, 16);

@@ -20,8 +20,6 @@
 
 #include "smsutils.h"
 
-#define USE_CUSTOM_RECV 1
-
 //Round up the erasure amount, so that memset can erase memory word-by-word.
 #define ZERO_PKT_ALIGNED(hdr, hdrSize) memset((hdr), 0, ((hdrSize) + 3) & ~3)
 
@@ -32,6 +30,8 @@
 #define CLIENT_MAX_BUFFER_SIZE 8192      //Allow up to 8192 bytes to be received.
 #define CLIENT_MAX_XMIT_SIZE   USHRT_MAX //Allow up to 65535 bytes to be transmitted.
 #define CLIENT_MAX_RECV_SIZE   8192      //Allow up to 8192 bytes to be received.
+// The large-read capability allows READ_ANDX replies beyond the session buffer.
+#define CLIENT_LARGE_DISC_READ_SIZE (60 * 1024)
 
 int smb_io_sema = -1;
 
@@ -42,7 +42,6 @@ int smb_io_sema = -1;
 extern int (*plwip_close)(int s);                                                                                                                 // #6
 extern int (*plwip_connect)(int s, struct sockaddr *name, socklen_t namelen);                                                                     // #7
 extern int (*plwip_recv)(int s, void *mem, int len, unsigned int flags);                                                                          // #9
-extern int (*plwip_recvfrom)(int s, void *mem, int hlen, void *payload, int plen, unsigned int flags, struct sockaddr *from, socklen_t *fromlen); // #10
 extern int (*plwip_send)(int s, void *dataptr, int size, unsigned int flags);                                                                     // #11
 extern int (*plwip_socket)(int domain, int type, int protocol);                                                                                   // #13
 extern int (*plwip_setsockopt)(int s, int level, int optname, const void *optval, socklen_t optlen);                                              // #19
@@ -184,6 +183,20 @@ static int RecvData(int sock, char *buf, int size)
     return size;
 }
 
+static int SkipReplyBytes(int size)
+{
+    char discard[64];
+    const int discard_size = sizeof(discard);
+
+    while (size > 0) {
+        int chunk = size < discard_size ? size : discard_size;
+        if (RecvData(main_socket, discard, chunk) != chunk)
+            return -1;
+        size -= chunk;
+    }
+    return 0;
+}
+
 //-------------------------------------------------------------------------
 static int GetSMBServerReply(int shdrlen, void *spayload, int rhdrlen)
 {
@@ -219,7 +232,9 @@ static int GetSMBServerReply(int shdrlen, void *spayload, int rhdrlen)
     totalpkt_size = nb_GetSessionMessageLength();
 
     //If rhdrlen is not specified, retrieve the whole packet. Otherwise, retrieve only the headers (caller will retrieve the payload separately).
-    size = (rhdrlen == 0) ? totalpkt_size : rhdrlen;
+    size = (rhdrlen == 0 || totalpkt_size < rhdrlen) ? totalpkt_size : rhdrlen;
+    if (size > sizeof(SMB_buf.smb))
+        return -2;
     rcv_size = RecvData(main_socket, (char *)&SMB_buf.smb, size);
     if (rcv_size <= 0)
         return -2;
@@ -598,12 +613,6 @@ static int smb_ReadAndX(u16 FID, u32 offsetlow, u32 offsethigh, void *readbuf, i
 {
     ReadAndXRequest_t *RR = &SMB_buf.smb.readAndXRequest;
     ReadAndXResponse_t *RRsp = &SMB_buf.smb.readAndXResponse;
-    register int r, DataLength;
-#ifdef USE_CUSTOM_RECV
-    int rcv_size, expected_size;
-#else
-    int padding;
-#endif
 
     ZERO_PKT_ALIGNED(RR, sizeof(ReadAndXRequest_t));
 
@@ -622,60 +631,31 @@ static int smb_ReadAndX(u16 FID, u32 offsetlow, u32 offsethigh, void *readbuf, i
 
     nb_SetSessionMessage(sizeof(ReadAndXRequest_t));
 
-#ifdef USE_CUSTOM_RECV
-    //Send the whole message, including the 4-byte direct transport packet header.
-    r = SendData(main_socket, (char *)&SMB_buf, sizeof(ReadAndXRequest_t) + 4);
-    if (r <= 0)
-        return -1;
-
-    //offset 49 is the offset of the DataOffset field within the ReadAndXResponse structure.
-    //recvfrom() is a custom function that will receive the reply.
-    do {
-        rcv_size = plwip_recvfrom(main_socket, &SMB_buf, 49, readbuf, nbytes, 0, NULL, NULL);
-        if (rcv_size <= 0)
-            return -2;
-    } while (nb_GetPacketType() != 0); // dropping NBSS Session Keep alive
-
-    expected_size = nb_GetSessionMessageLength() + 4;
-    DataLength = (int)(((u32)RRsp->DataLengthHigh << 16) | RRsp->DataLengthLow);
-
-    // Handle fragmented packets
-    while (rcv_size < expected_size) {
-        r = plwip_recvfrom(main_socket, NULL, 0, &((u8 *)readbuf)[rcv_size - RRsp->DataOffset - 4], expected_size - rcv_size, 0, NULL, NULL); // - rcv_size
-        // 0: the connection is closed, < 0: an error
-        if (r <= 0)
-            return -2;
-        rcv_size += r;
-    }
-#else
-    r = GetSMBServerReply(0, NULL, sizeof(ReadAndXResponse_t));
-    if (r <= 0)
+    const int header_size = sizeof(*RRsp);
+    int reply_size = GetSMBServerReply(0, NULL, header_size);
+    if (reply_size < 0)
+        return reply_size;
+    if (reply_size < header_size)
         return -EIO;
 
-    // check there's no error
-    if ((RRsp->smbH.Eclass | (RRsp->smbH.Ecode << 16)) != STATUS_SUCCESS)
-        return -EIO;
-
-    //Skip any padding bytes.
-    padding = RRsp->DataOffset - sizeof(ReadAndXResponse_t);
-    if (padding > 0) {
-        r = RecvData(main_socket, (char *)(RRsp + 1), padding);
-        if (r <= 0)
-            return -2;
+    int data_offset = RRsp->DataOffset;
+    int data_size = RRsp->DataLengthLow;
+    if (RRsp->smbH.Eclass != STATUS_SUCCESS || RRsp->smbH.Ecode != STATUS_SUCCESS ||
+        (u16)RRsp->DataLengthHigh != 0 || data_size > nbytes ||
+        (data_size > 0 && (data_offset < header_size || data_offset > reply_size - data_size))) {
+        return SkipReplyBytes(reply_size - header_size) < 0 ? -2 : -EIO;
     }
+    if (data_size == 0)
+        return SkipReplyBytes(reply_size - header_size) < 0 ? -2 : 0;
 
-    DataLength = (int)(((u32)RRsp->DataLengthHigh << 16) | RRsp->DataLengthLow);
-    if (DataLength > 0) {
-        r = RecvData(main_socket, readbuf, DataLength);
-        if (r <= 0)
-            return -2;
-    }
-#endif
-
-    return DataLength;
+    if (SkipReplyBytes(data_offset - header_size) < 0 ||
+        RecvData(main_socket, readbuf, data_size) != data_size ||
+        SkipReplyBytes(reply_size - data_offset - data_size) < 0)
+        return -2;
+    return data_size;
 }
 
-int smb_ReadFile(u16 FID, u32 offsetlow, u32 offsethigh, void *readbuf, int nbytes)
+static int smb_read_file(u16 FID, u32 offsetlow, u32 offsethigh, void *readbuf, int nbytes, int disc_read)
 {
     int result, remaining, toRead;
     char *ptr;
@@ -685,10 +665,20 @@ int smb_ReadFile(u16 FID, u32 offsetlow, u32 offsethigh, void *readbuf, int nbyt
 
     WAITIOSEMA(smb_io_sema);
 
+    int read_size = CLIENT_MAX_RECV_SIZE;
+    if (disc_read && (cdvdman_settings.common.flags & IOPCORE_SMB_TAILSCALE) &&
+        (server_specs.Capabilities & SERVER_CAP_LARGE_READX))
+        read_size = CLIENT_LARGE_DISC_READ_SIZE;
+
     while (remaining > 0) {
-        toRead = remaining > CLIENT_MAX_RECV_SIZE ? CLIENT_MAX_RECV_SIZE : remaining;
+        toRead = remaining > read_size ? read_size : remaining;
 
         result = smb_ReadAndX(FID, offsetlow, offsethigh, ptr, toRead);
+        if (result == -EIO && toRead > CLIENT_MAX_RECV_SIZE) {
+            server_specs.Capabilities &= ~SERVER_CAP_LARGE_READX;
+            read_size = CLIENT_MAX_RECV_SIZE;
+            continue;
+        }
         if (result <= 0) {
             SIGNALIOSEMA(smb_io_sema);
             return result;
@@ -705,6 +695,11 @@ int smb_ReadFile(u16 FID, u32 offsetlow, u32 offsethigh, void *readbuf, int nbyt
     SIGNALIOSEMA(smb_io_sema);
 
     return nbytes;
+}
+
+int smb_ReadFile(u16 FID, u32 offsetlow, u32 offsethigh, void *readbuf, int nbytes)
+{
+    return smb_read_file(FID, offsetlow, offsethigh, readbuf, nbytes, 0);
 }
 
 //-------------------------------------------------------------------------
@@ -781,7 +776,7 @@ int smb_WriteFile(u16 FID, u32 offsetlow, u32 offsethigh, void *writebuf, int nb
 //-------------------------------------------------------------------------
 int smb_ReadCD(unsigned int lsn, unsigned int nsectors, void *buf, int part_num)
 {
-    return smb_ReadFile(cdvdman_settings.FIDs[part_num], lsn * 2048, lsn >> 21, buf, (int)(nsectors * 2048));
+    return smb_read_file(cdvdman_settings.FIDs[part_num], lsn * 2048, lsn >> 21, buf, (int)(nsectors * 2048), 1);
 }
 
 void smb_CloseAll(void)

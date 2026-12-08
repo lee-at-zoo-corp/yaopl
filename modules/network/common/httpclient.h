@@ -25,6 +25,7 @@ int HttpSendGetRequest(s32 HttpSocket, const char *UserAgent, const char *host, 
 // The largest DNS name, including a trailing dot and the null terminator,
 // fits in this SIF RPC buffer.
 #define HTTP_CLIENT_DNS_NAME_MAX    256
+#define HTTP_CLIENT_RPC_ID          0x00001B14
 
 enum HTTP_CLIENT_CMD {
     HTTP_CLIENT_CMD_CONN_ESTAB,

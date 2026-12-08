@@ -26,7 +26,7 @@ static int imgdrv_offset_ioprpsiz = 0;
 // cpu_ticks() reads COP0 Count, which advances once per EE CPU cycle.
 #define EE_COUNT_TICKS_PER_SECOND (2u * kBUSCLK)
 #define TAILSCALE_RPC_BIND_TIMEOUT_SECONDS 1u
-#define TAILSCALE_TUNNEL_TIMEOUT_SECONDS   24u
+#define TAILSCALE_DIRECT_TIMEOUT_SECONDS  24u
 
 static int startTailscale(const TailscalePeer *peer, u64 handoff_clock)
 {
@@ -62,7 +62,9 @@ static int startTailscale(const TailscalePeer *peer, u64 handoff_clock)
 
     u32 previous = cpu_ticks();
     u64 elapsed_ticks = 0;
-    const u64 tunnel_timeout_ticks = (u64)EE_COUNT_TICKS_PER_SECOND * TAILSCALE_TUNNEL_TIMEOUT_SECONDS;
+    bool has_relay = peer->relays[0].port != 0 || peer->relays[1].port != 0;
+    unsigned int timeout_seconds = has_relay ? TAILSCALE_DERP_TUNNEL_TIMEOUT_SECONDS : TAILSCALE_DIRECT_TIMEOUT_SECONDS;
+    const u64 tunnel_timeout_ticks = (u64)EE_COUNT_TICKS_PER_SECOND * timeout_seconds;
     do {
         if (SifCallRpc(&client, TAILSCALE_RPC_STATUS, 0, NULL, 0, &result, sizeof(result), NULL, NULL) < 0)
             return 0;

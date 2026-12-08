@@ -17,6 +17,7 @@
 #include <fileXio_rpc.h> // fileXioFormat, fileXioMount, fileXioUmount, fileXioDevctl
 #include <io_common.h>   // FIO_MT_RDWR
 
+#include <atahw.h>
 #include <hdd-ioctl.h>
 
 #define OPL_HDD_MODE_PS2LOGO_OFFSET 0x17F8
@@ -94,6 +95,22 @@ static int hddCheckHDProKit(void)
         LOG("HDDSUPPORT HD Pro Kit detected!\n");
 
     return ret;
+}
+
+static bool hddAtaDeviceAbsent(void)
+{
+    // An empty ATA bus can report this status even when DEV9 advertises HDD
+    // support. Its DRQ bit is set, so ATAD would wait for data that never comes.
+    const u16 no_device_status = 0xff7f;
+    USE_ATA_REGS;
+
+    DIntr();
+    ee_kmode_enter();
+    const u16 status = ata_hwport->r_control;
+    ee_kmode_exit();
+    EIntr();
+
+    return status == no_device_status;
 }
 
 // Taken from libhdd:
@@ -201,6 +218,8 @@ int hddLoadModules(void)
             retLoadModule = sysLoadModuleBuffer(&hdpro_atad_irx, size_hdpro_atad_irx, 0, NULL);
             LOG("[XHDD]:\n");
             sysLoadModuleBuffer(&xhdd_irx, size_xhdd_irx, 6, "-hdpro");
+        } else if (hddAtaDeviceAbsent()) {
+            retLoadModule = -ENODEV;
         } else {
             LOG("[ATAD]:\n");
             retLoadModule = sysLoadModuleBuffer(&ps2atad_irx, size_ps2atad_irx, 0, NULL);

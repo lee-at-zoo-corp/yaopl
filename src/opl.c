@@ -282,7 +282,7 @@ static void itemExecSelect(struct menu_item *curMenu)
             if (curMenu->current) {
                 config_set_t *configSet = menuLoadConfig();
                 // No settings: the game left the list while they were loaded, and the menu is being rebuilt
-                if (configSet != NULL && menuCheckGameParentalLock(configSet) == 0)
+                if (configSet != NULL && menuCheckGameParentalLock(configSet) == 0 && curMenu->current != NULL)
                     support->itemLaunch(support, curMenu->current->item.id, configSet);
             }
         } else {

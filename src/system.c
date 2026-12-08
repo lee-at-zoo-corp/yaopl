@@ -151,6 +151,18 @@ exit:
     return ret;
 }
 
+int sysBindRpc(SifRpcClientData_t *client, unsigned int service)
+{
+    const unsigned int bind_attempts = 100;
+    const unsigned int bind_delay_us = 10000;
+    for (unsigned int i = 0; i < bind_attempts; i++) {
+        if (SifBindRpc(client, service, 0) >= 0 && client->server != NULL)
+            return 0;
+        usleep(bind_delay_us);
+    }
+    return -ETIMEDOUT;
+}
+
 #define OPL_SIF_CMD_BUFF_SIZE 1
 static SifCmdHandlerData_t OplSifCmdbuffer[OPL_SIF_CMD_BUFF_SIZE];
 static unsigned char dev9Initialized = 0, dev9Loaded = 0, dev9InitCount = 0;

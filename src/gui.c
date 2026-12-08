@@ -1115,10 +1115,14 @@ reload_tailscale_settings:;
             goto reload_tailscale_settings;
         }
 #endif
-        if (result == NETCFG_RECONNECT)
+        if (result == NETCFG_RECONNECT) {
             oplReconnectSMB();
-        else
+        } else {
+            bool reconnectRequired = ethInvalidateChangedSMBSettings();
             applyConfig(-1, -1, overlay_active || tailscale_changed);
+            if (reconnectRequired)
+                guiMsgBox(_l(_STR_SMB_RECONNECT_REQUIRED), 0, NULL);
+        }
     }
 }
 

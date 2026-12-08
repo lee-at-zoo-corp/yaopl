@@ -343,10 +343,13 @@ clean:
 	$(MAKE) -C modules/network/SMSUTILS clean
 	echo " -SMSTCPIP"
 	$(MAKE) -C modules/network/SMSTCPIP clean
+	$(MAKE) -C modules/network/SMSTCPIP TAILSCALE_LEGACY_IP=1 clean
 	echo " -in-game SMAP"
 	$(MAKE) -C modules/network/smap-ingame clean
 	echo " -smbinit"
 	$(MAKE) -C modules/network/smbinit clean
+	echo " -smbman"
+	$(MAKE) -C modules/network/smbman clean
 	echo " -nbns"
 	$(MAKE) -C modules/network/nbns clean
 	echo " -httpclient"
@@ -720,7 +723,10 @@ $(EE_ASM_DIR)netman.c: $(PS2SDK)/iop/irx/netman.irx | $(EE_ASM_DIR)
 $(EE_ASM_DIR)ps2ips.c: $(PS2SDK)/iop/irx/ps2ips.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
-$(EE_ASM_DIR)smbman.c: $(PS2SDK)/iop/irx/smbman.irx | $(EE_ASM_DIR)
+modules/network/smbman/smbman.irx: download_smbman
+	$(MAKE) -C modules/network/smbman
+
+$(EE_ASM_DIR)smbman.c: modules/network/smbman/smbman.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
 modules/network/smbinit/smbinit.irx: modules/network/smbinit FORCE_BUILD_CHECK
@@ -911,6 +917,10 @@ download_lwNBD:
 download_usbd:
 	./download_usbd.sh
 
+.PHONY: download_smbman
+download_smbman:
+	bash ./download_smbman.sh
+
 download_mmce:
 	./download_mmce.sh
 
@@ -1018,7 +1028,10 @@ $(EE_ASM_DIR)tailscale_unpack.c: $(TS_DIR)/unpack/unpack.irx | $(EE_ASM_DIR)
 IRX_PACKER = $(TS_DIR)/pack_irx.py
 
 $(EE_ASM_DIR)tailscale_ingame.c: $(TS_DIR)/iop/tailscale-ingame.irx $(IRX_PACKER) | $(EE_ASM_DIR)
-$(EE_ASM_DIR)tailscale_smstcpip.c: modules/network/SMSTCPIP/SMSTCPIP.irx $(IRX_PACKER) | $(EE_ASM_DIR)
+modules/network/SMSTCPIP/tailscale-smstcpip.irx: modules/network/SMSTCPIP FORCE_BUILD_CHECK
+	$(MAKE) $(SMSTCPIP_INGAME_CFLAGS) -C $< TAILSCALE_LEGACY_IP=1
+
+$(EE_ASM_DIR)tailscale_smstcpip.c: modules/network/SMSTCPIP/tailscale-smstcpip.irx $(IRX_PACKER) | $(EE_ASM_DIR)
 $(EE_ASM_DIR)tailscale_smbinit.c: modules/network/smbinit/smbinit.irx $(IRX_PACKER) | $(EE_ASM_DIR)
 
 $(addprefix $(EE_ASM_DIR),tailscale_ingame.c tailscale_smstcpip.c tailscale_smbinit.c):

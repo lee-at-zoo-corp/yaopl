@@ -50,7 +50,10 @@ a lot of data that needs to be copied, this should be set high. */
 
 /* MEMP_NUM_TCP_PCB: the number of simulatenously active TCP
    connections. */
-#ifdef INGAME_DRIVER
+#if defined(TAILSCALE_LEGACY_IP)
+// SMB plus two relay connections, since a cancelled connect can still be pending.
+#define MEMP_NUM_TCP_PCB 3
+#elif defined(INGAME_DRIVER)
 #define MEMP_NUM_TCP_PCB 1
 #else
 #define MEMP_NUM_TCP_PCB 2
@@ -66,7 +69,11 @@ a lot of data that needs to be copied, this should be set high. */
 
 /* MEMP_NUM_TCP_SEG: the number of simultaneously queued TCP
    segments. */
+#ifdef TAILSCALE_LEGACY_IP
+#define MEMP_NUM_TCP_SEG (MEMP_NUM_TCP_PCB * TCP_SND_QUEUELEN)
+#else
 #define MEMP_NUM_TCP_SEG TCP_SND_QUEUELEN
+#endif
 
 /* MEMP_NUM_SYS_TIMEOUT: the number of simulateously active
    timeouts. */
@@ -74,7 +81,11 @@ a lot of data that needs to be copied, this should be set high. */
 #define MEMP_NUM_SYS_TIMEOUT 1
 
 /* MEMP_NUM_NETCONN: the number of struct netconns. */
-#ifdef INGAME_DRIVER
+#if defined(TAILSCALE_LEGACY_IP)
+#define MEMP_NUM_NETCONN (MEMP_NUM_TCP_PCB + MEMP_NUM_UDP_PCB)
+// Each socket can hold a partially consumed receive buffer.
+#define MEMP_NUM_NETBUF MEMP_NUM_NETCONN
+#elif defined(INGAME_DRIVER)
 #define MEMP_NUM_NETCONN 1
 #endif
 
@@ -210,7 +221,8 @@ a lot of data that needs to be copied, this should be set high. */
 #endif
 
 /* ---------- UDP options ---------- */
-#ifdef INGAME_DRIVER
+// Direct WireGuard and discovery use UDP during game loading.
+#if defined(INGAME_DRIVER) && !defined(TAILSCALE_LEGACY_IP)
 #define LWIP_UDP 0
 #else
 #define LWIP_UDP 1

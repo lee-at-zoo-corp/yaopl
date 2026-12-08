@@ -16,6 +16,7 @@
 #define PACKET_SIZE       (TAILSCALE_MTU + 32)
 #define BODY_SIZE         (KEY_SIZE + PACKET_SIZE)
 #define MAX_FRAME_SIZE    (64 * 1024 + KEY_SIZE)
+#define NETWORK_IDLE_MS   8000
 
 enum
 {
@@ -62,13 +63,18 @@ static struct
     DerpState state;
 } derp;
 
+static void reset_network_deadline(void)
+{
+    derp.deadline = wireguard_sys_now() + NETWORK_IDLE_MS;
+}
+
 static bool start_next_relay(void)
 {
     while (derp.relay_index < TAILSCALE_RELAY_COUNT) {
         const TailscaleRelay *relay = &derp.config->relays[derp.relay_index++];
         if (relay->port != 0 && relay->ipv4[0] != 0 && derp_tcp_start(relay)) {
             derp.state = DERP_CONNECTING;
-            derp.deadline = wireguard_sys_now() + 8000;
+            reset_network_deadline();
             return true;
         }
     }
@@ -137,6 +143,7 @@ static bool start_tls(void)
     memcpy(derp.output + sizeof(prefix) - 1 + host_length, suffix, sizeof(suffix) - 1);
     derp.output_size = sizeof(prefix) + host_length + sizeof(suffix) - 2;
     derp.state = DERP_HTTP;
+    reset_network_deadline();
     return true;
 }
 
@@ -250,6 +257,7 @@ static bool poll_tls(void)
             if (sent <= 0)
                 return false;
             br_ssl_engine_sendrec_ack(engine, sent);
+            reset_network_deadline();
         } else if ((state & BR_SSL_SENDAPP) && derp.output_size != 0) {
             buffer = br_ssl_engine_sendapp_buf(engine, &length);
             size_t pending = derp.output_size - derp.output_used;
@@ -277,6 +285,9 @@ static bool poll_tls(void)
             if (received <= 0)
                 return false;
             br_ssl_engine_recvrec_ack(engine, received);
+            // Certificate verification runs here and can exceed the network
+            // idle timeout on the IOP. Start counting after BearSSL returns.
+            reset_network_deadline();
         } else {
             break;
         }
