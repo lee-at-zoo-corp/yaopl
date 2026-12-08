@@ -103,3 +103,17 @@ and restart Samba.
   network alternative.
 - SMB and UDPBD cannot run at the same time.
 - The SMB password is stored in plain text in `conf_network.cfg`.
+
+## In-game EE networking
+
+Build with `EE_SMB=1` to run SMB login, file open and close, and disc reads on the
+Emotion Engine from the first game-loader session. The EE serves the game executable
+and reboot image, then opens a new EE session after each IOP reset. It enables
+`EE_TCP=1` by default, with a 32 KiB receive window.
+The same SMB client can use the LAN with `TAILSCALE=0` or a tailnet with
+`TAILSCALE=1`. The menu keeps its existing SMB client. Games configured with
+virtual memory cards use the IOP SMB client for disc and memory-card access.
+
+`EE_TCP=1 EE_SMB=0` builds the EE TCP worker without the EE SMB client. Tailscale
+is selected independently. The TCP worker exposes a single outbound connection
+and uses an IP packet adapter supplied by the caller.

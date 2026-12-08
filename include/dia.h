@@ -15,6 +15,8 @@ typedef enum {
     UI_SPACER,
     // A string label
     UI_LABEL,
+    // A controller icon followed by a label
+    UI_ICON_LABEL,
     // Ok button
     UI_OK, // Just a shortcut for BUTTON with OK label and id 1!
     // Universal button (display's label, returns id on X)
@@ -53,6 +55,12 @@ struct UIItem
         } label;
 
         struct
+        {
+            int iconId;
+            int stringId;
+        } iconLabel;
+
+        struct
         { // integer value
             // default value
             int def;
@@ -80,8 +88,19 @@ struct UIItem
     };
 };
 
+struct UIDialogShortcut
+{
+    int enum_id;
+    int enum_value;
+    int prompt_id;
+    int button;
+    int result;
+};
+
 /// Dialog display
 int diaExecuteDialog(struct UIItem *ui, int uiId, short inMenu, int (*updater)(int modified));
+int diaExecuteDialogWithShortcut(struct UIItem *ui, int uiId, short inMenu, int (*updater)(int modified),
+                                 const struct UIDialogShortcut *shortcut);
 void diaRenderUI(struct UIItem *ui, short inMenu, struct UIItem *cur, int haveFocus);
 int diaShowKeyb(char *text, int maxLen, int hide_text, const char *title);
 void diaSetEnabled(struct UIItem *ui, int id, int enabled);

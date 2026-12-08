@@ -74,6 +74,7 @@ void setErrorMessageWithCode(int strId, int error);
 int loadConfig(int types);
 int saveConfig(int types, int showUI);
 void applyConfig(int themeID, int langID, int skipDeviceRefresh);
+void oplReconnectSMB(void);
 void menuDeferredUpdate(void *data);
 void moduleUpdateMenu(int mode, int themeChanged, int langChanged);
 void handleLwnbdSrv();
@@ -100,7 +101,17 @@ extern int ps2_netmask[4];
 extern int ps2_gateway[4];
 extern int ps2_dns[4];
 extern int gETHOpMode; // See ETH_OP_MODES.
-extern int gPCShareAddressIsNetBIOS;
+
+enum SMBAddressType {
+    SMB_ADDRESS_IP,
+    SMB_ADDRESS_HOSTNAME,
+    SMB_ADDRESS_NETBIOS,
+};
+
+// DNS names can have 253 characters plus an optional trailing dot.
+#define SMB_HOSTNAME_SIZE 255
+extern int gPCShareAddressType;
+extern char gPCShareHostname[SMB_HOSTNAME_SIZE];
 extern int pc_ip[4];
 extern int gPCPort;
 // Please keep these string lengths in-sync with the limits within CDVDMAN.

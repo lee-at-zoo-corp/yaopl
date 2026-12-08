@@ -16,7 +16,7 @@ IRX_ID("HTTP_Client", 1, 1);
 static SifRpcDataQueue_t SifQueueData;
 static SifRpcServerData_t SifServerData;
 static int RpcThreadID;
-static unsigned char SifServerRxBuffer[256];
+static unsigned char SifServerRxBuffer[HTTP_CLIENT_DNS_NAME_MAX];
 static unsigned char SifServerTxBuffer[16];
 static unsigned char DmaBuffer[512];
 
@@ -34,6 +34,15 @@ static void *SifRpc_handler(int fno, void *buffer, int nbytes)
         case HTTP_CLIENT_CMD_CONN_CLOSE:
             HttpCloseConnection(((struct HttpClientConnCloseArgs *)buffer)->socket);
             break;
+        case HTTP_CLIENT_CMD_RESOLVE_IPV4: {
+            struct HttpClientResolveResult *reply = (void *)SifServerTxBuffer;
+            reply->result = -EINVAL;
+            if (nbytes == HTTP_CLIENT_DNS_NAME_MAX) {
+                ((char *)buffer)[HTTP_CLIENT_DNS_NAME_MAX - 1] = '\0';
+                reply->result = HttpResolveIPv4(buffer, reply->address);
+            }
+            break;
+        }
         case HTTP_CLIENT_CMD_SEND_GET_REQ:
             if (((struct HttpClientSendGetArgs *)buffer)->out_len > sizeof(DmaBuffer)) {
                 printf("HttpClient: truncating output.\n");
@@ -64,7 +73,7 @@ static void *SifRpc_handler(int fno, void *buffer, int nbytes)
 static void RpcThread(void *arg)
 {
     sceSifSetRpcQueue(&SifQueueData, GetThreadId());
-    sceSifRegisterRpc(&SifServerData, 0x00001B14, &SifRpc_handler, SifServerRxBuffer, NULL, NULL, &SifQueueData);
+    sceSifRegisterRpc(&SifServerData, HTTP_CLIENT_RPC_ID, &SifRpc_handler, SifServerRxBuffer, NULL, NULL, &SifQueueData);
     sceSifRpcLoop(&SifQueueData);
 }
 
@@ -77,7 +86,7 @@ int _start(int argc, char *argv[])
 
     if (RegisterLibraryEntries(&_exp_httpc) == 0) {
         thread.attr = TH_C;
-        thread.option = 0x00001B14;
+        thread.option = HTTP_CLIENT_RPC_ID;
         thread.thread = &RpcThread;
         thread.priority = 0x20;
         thread.stacksize = 0x800;

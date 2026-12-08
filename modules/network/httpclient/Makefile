@@ -5,4 +5,5 @@ IOP_INCS += -I../common
 
 include $(PS2SDK)/Defs.make
 include ../../Rules.bin.make
-include $(PS2SDK)/samples/Makefile.iopglobal
+
+$(IOP_OBJS_DIR)main.o $(IOP_OBJS_DIR)httpclient.o: ../common/httpclient.h

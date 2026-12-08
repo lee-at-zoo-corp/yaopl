@@ -1,6 +1,7 @@
 #ifndef __ETH_SUPPORT_H
 #define __ETH_SUPPORT_H
 
+#include <stdbool.h>
 #include "include/iosupport.h"
 
 #define ETH_MODE_UPDATE_DELAY 300
@@ -16,12 +17,19 @@ typedef struct
 } smb_vmc_infos_t;
 
 void ethInit(item_list_t *itemList); // Full initialization (Start ETH + SMB and apply configuration). GUI must be already initialized, used by GUI to start SMB mode.
+void ethInvalidateSMB(void);
+bool ethInvalidateChangedSMBSettings(void);
+#ifdef TAILSCALE
+void ethCloseSMB(void);
+#endif
 void ethDeinitModules(void);         // Module-only deinitialization, without the GUI's knowledge (for specific reasons, otherwise unused).
 int ethLoadInitModules(void);        // Initializes Ethernet and applies configuration.
 int ethSMAPIsLoaded(void);           // 1 once the SMAP driver was loaded; it then owns the network adapter.
 void ethDisplayErrorStatus(void);    // Displays the current error status (if any). GUI must be already initialized.
 int ethGetNetConfig(u8 *ip_address, u8 *netmask, u8 *gateway);
+int ethGetDHCPLease(u8 *ip_address, u8 *netmask, u8 *gateway, u8 *dns);
 int ethApplyConfig(void);
+int ethRenewDHCP(void);
 int ethGetDHCPStatus(void);
 item_list_t *ethGetObject(int initOnly);
 

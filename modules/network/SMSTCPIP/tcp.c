@@ -62,6 +62,9 @@
 
 #if LWIP_TCP
 
+// Bound connects even when a queued SYN cannot make retransmission progress.
+#define TCP_SYN_SENT_TIMEOUT_MS 15000
+
 /* Incremented every coarse grained timer shot
    (typically every 500 ms, determined by TCP_COARSE_TIMEOUT). */
 u32_t tcp_ticks;
@@ -525,14 +528,15 @@ err_t tcp_connect(struct tcp_pcb *pcb, struct ip_addr *ipaddr, u16_t port,
     pcb->rcv_wnd = TCP_WND;
     pcb->snd_wnd = TCP_WND;
     pcb->mss = TCP_MSS;
+    struct netif *route = ip_route(ipaddr);
+    const unsigned int header_bytes = IP_HLEN + TCP_HLEN;
+    if (route != NULL && route->mtu > header_bytes) {
+        const unsigned int route_mss = route->mtu - header_bytes;
+        if (route_mss < pcb->mss)
+            pcb->mss = route_mss;
+    }
     pcb->cwnd = 1;
     pcb->ssthresh = pcb->mss * 10;
-    pcb->state = SYN_SENT;
-#if LWIP_CALLBACK_API
-    pcb->connected = connected;
-#endif /* LWIP_CALLBACK_API */
-    TCP_REG(&tcp_active_pcbs, pcb);
-
     /* Build an MSS option */
     optdata = htonl(((u32_t)2 << 24) |
                     ((u32_t)4 << 16) |
@@ -541,6 +545,12 @@ err_t tcp_connect(struct tcp_pcb *pcb, struct ip_addr *ipaddr, u16_t port,
 
     ret = tcp_enqueue(pcb, NULL, 0, TCP_SYN, 0, (u8_t *)&optdata, 4);
     if (ret == ERR_OK) {
+        pcb->state = SYN_SENT;
+        pcb->tmr = tcp_ticks;
+#if LWIP_CALLBACK_API
+        pcb->connected = connected;
+#endif
+        TCP_REG(&tcp_active_pcbs, pcb);
         tcp_output(pcb);
     }
     return ret;
@@ -578,9 +588,10 @@ void tcp_slowtmr(void)
 
         pcb_remove = 0;
 
-        if (pcb->state == SYN_SENT && pcb->nrtx == TCP_SYNMAXRTX) {
+        if (pcb->state == SYN_SENT && (pcb->nrtx == TCP_SYNMAXRTX ||
+                                      tcp_ticks - pcb->tmr >= TCP_SYN_SENT_TIMEOUT_MS / TCP_SLOW_INTERVAL)) {
             ++pcb_remove;
-            LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: max SYN retries reached\n"));
+            LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: SYN timed out\n"));
         } else if (pcb->nrtx == TCP_MAXRTX) {
             ++pcb_remove;
             LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: max DATA retries reached\n"));

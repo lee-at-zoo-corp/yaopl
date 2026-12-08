@@ -170,7 +170,14 @@ static void _menuSaveConfig()
 static void _menuRequestConfig()
 {
     WaitSema(menuSemaId);
-    if (selected_item->item->current != NULL && itemConfigId != selected_item->item->current->item.id) {
+    if (selected_item->item->current == NULL) {
+        if (itemConfig) {
+            configFree(itemConfig);
+            itemConfig = NULL;
+        }
+        itemConfigId = -1;
+        actionStatus = 0;
+    } else if (itemConfigId != selected_item->item->current->item.id) {
         if (itemConfig) {
             configFree(itemConfig);
             itemConfig = NULL;
@@ -375,21 +382,15 @@ void menuAppendItem(menu_item_t *item)
     SignalSema(menuListSemaId);
 }
 
-static void refreshMenuPosition(void)
+static int selectFirstVisibleMenu(void)
 {
-    // Find the first menu in the list that is visible and set it as the active menu.
-    if (menu == NULL)
-        return;
-
-    menu_list_t *cur = menu;
-    while (cur->item->visible == 0 && cur->next)
-        cur = cur->next;
-
-    if (cur->item->visible == 0) {
-        // No visible menu was found, just set the current menu to the first one in the list.
-        selected_item = menu;
-    } else
-        selected_item = cur;
+    for (menu_list_t *cur = menu; cur; cur = cur->next) {
+        if (cur->item->visible) {
+            selected_item = cur;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 void submenuRebuildCache(submenu_list_t *submenu)
@@ -986,11 +987,8 @@ void menuHandleInputMenu()
     }
 
     if (getKeyOn(KEY_START) || getKeyOn(gSelectButton == KEY_CIRCLE ? KEY_CROSS : KEY_CIRCLE)) {
-        // Check if there is anything to show the user, at all.
-        if (gAPPStartMode || gETHStartMode || gBDMStartMode || gHDDStartMode || gMMCEStartMode) {
+        if (selectFirstVisibleMenu())
             guiSwitchScreen(GUI_SCREEN_MAIN);
-            refreshMenuPosition();
-        }
     }
 }
 

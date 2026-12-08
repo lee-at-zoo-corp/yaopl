@@ -14,7 +14,9 @@ clean:
 	rm -f -r bin
 	rm -f src/*.o
 
-rebuild: clean all
+rebuild:
+	$(MAKE) clean
+	$(MAKE) all
 	
 bin/opl2iso: src/opl2iso.o
 	@mkdir -p bin

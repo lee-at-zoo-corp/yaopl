@@ -18,6 +18,7 @@
 // UI spacing of the dialogues (pixels between consecutive items)
 #define UI_SPACING_H      10
 #define UI_SPACING_V      2
+#define UI_ICON_LABEL_GAP 10
 // spacer ui element width (simulates tab)
 #define UI_SPACER_WIDTH   50
 // minimal pixel width of spacer
@@ -106,8 +107,22 @@ int diaShowKeyb(char *text, int maxLen, int hide_text, const char *title)
             rmDrawLine(25, 38, 615, 38, gColWhite);
         }
 
-        // Text
-        fntRenderString(gTheme->fonts[0], 50, 120, ALIGN_NONE, 0, 0, hide_text ? mask_buffer : text, gTheme->textColor);
+        // The keyboard edits at the end of the string, so keep the suffix visible.
+        const char *visibleText = mask_buffer ? mask_buffer : (hide_text ? "" : text);
+        const int textWidth = rmScaleX(screenWidth - 50 - 25);
+        if (fntCalcDimensions(gTheme->fonts[0], visibleText) > textWidth) {
+            const char *last = visibleText + strlen(visibleText);
+            while (visibleText < last) {
+                const char *middle = visibleText + (last - visibleText) / 2;
+                if (fntCalcDimensions(gTheme->fonts[0], middle) > textWidth)
+                    visibleText = middle + 1;
+                else
+                    last = middle;
+            }
+            while ((*visibleText & 0xc0) == 0x80)
+                visibleText++;
+        }
+        fntRenderString(gTheme->fonts[0], 50, 120, ALIGN_NONE, 0, 0, visibleText, gTheme->textColor);
 
         // separating line for simpler orientation
         rmDrawLine(25, 138, 615, 138, gColWhite);
@@ -443,6 +458,11 @@ static void diaRenderItem(int x, int y, struct UIItem *item, int selected, int h
     switch (item->type) {
         case UI_TERMINATOR:
             return;
+
+        case UI_ICON_LABEL:
+            *w = guiDrawIconAndText(item->iconLabel.iconId, item->iconLabel.stringId, gTheme->fonts[0],
+                                    x + UI_ICON_LABEL_GAP, y, txtcol) - x;
+            break;
 
         case UI_BUTTON:
         case UI_LABEL: {
@@ -872,6 +892,12 @@ static struct UIItem *diaFindByID(struct UIItem *ui, int id)
 
 int diaExecuteDialog(struct UIItem *ui, int uiId, short inMenu, int (*updater)(int modified))
 {
+    return diaExecuteDialogWithShortcut(ui, uiId, inMenu, updater, NULL);
+}
+
+int diaExecuteDialogWithShortcut(struct UIItem *ui, int uiId, short inMenu, int (*updater)(int modified),
+                                 const struct UIDialogShortcut *shortcut)
+{
     rmGetScreenExtents(&screenWidth, &screenHeight);
 
     struct UIItem *cur = NULL;
@@ -886,6 +912,7 @@ int diaExecuteDialog(struct UIItem *ui, int uiId, short inMenu, int (*updater)(i
         return -1;
 
     int haveFocus = 0, modified;
+    struct UIItem *prompt = shortcut ? diaFindByID(ui, shortcut->prompt_id) : NULL;
 
     diaStoreScrollSpeed();
 
@@ -896,6 +923,11 @@ int diaExecuteDialog(struct UIItem *ui, int uiId, short inMenu, int (*updater)(i
     // okay, we have the first selectable item
     // we can proceed with rendering etc. etc.
     while (1) {
+        const bool shortcutActive = prompt && cur->id == shortcut->enum_id && cur->type == UI_ENUM &&
+                                    diaIsControllable(cur) && cur->intvalue.current == shortcut->enum_value;
+        if (prompt)
+            prompt->visible = shortcutActive;
+
         guiLock(); // as in diaShowKeyb()
         rmStartFrame();
         diaRenderUI(ui, inMenu, cur, haveFocus);
@@ -903,6 +935,20 @@ int diaExecuteDialog(struct UIItem *ui, int uiId, short inMenu, int (*updater)(i
         guiUnlock();
 
         readPads();
+
+        if (shortcutActive && getKeyOn(shortcut->button)) {
+            prompt->visible = 0;
+            diaRestoreScrollSpeed();
+            sfxPlay(SFX_CONFIRM);
+            return shortcut->result;
+        }
+
+        // Right can enter the editor when the select button is used by a shortcut.
+        if (shortcutActive && !haveFocus && shortcut->button == gSelectButton && getKeyOn(KEY_RIGHT)) {
+            haveFocus = 1;
+            sfxPlay(SFX_CONFIRM);
+            continue;
+        }
 
         if (haveFocus) {
             modified = 1;

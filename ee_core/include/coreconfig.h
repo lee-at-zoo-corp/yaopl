@@ -2,6 +2,8 @@
 #define EE_CORE_CONFIG_H_
 
 #include <osd_config.h>
+#include "../../modules/network/tailscale/ee_crypto.h"
+#include "../../modules/network/tailscale/peer.h"
 #define CORE_EXIT_PATH_MAX_LEN      (256)
 #define CORE_GAME_MODE_DESC_MAX_LEN (16)
 #define CORE_GAME_ID_MAX_LEN        (16)
@@ -70,6 +72,12 @@ struct EECoreConfig_t
 
     // MMCE cards to switch back to the boot card on IGR: bit 0 = memory-card slot 1, bit 1 = slot 2.
     int MMCEIGRSettings;
+
+    int useTailscale;
+    int useEeSmb;
+    u32 eeTcpLocal, eeTcpNetmask, eeTcpGateway;
+    TailscaleCryptoWorkspace *tailscaleCryptoWorkspace;
+    TailscalePeer tailscalePeer;
 };
 
 #define USE_LOCAL_EECORE_CONFIG struct EECoreConfig_t *config = &g_ee_core_config;

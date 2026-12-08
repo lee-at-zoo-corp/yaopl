@@ -747,3 +747,20 @@ gui_strings:
 - comment: Shown instead of the VMC settings of a game on a UDPBD server that drops what is written (udpbd-vexfat).
   label: UDPBD_READ_ONLY_VMC
   string: This UDPBD server is read-only, so no VMC can be used on it; the game saves to the real memory card.
+
+- label: RENEW_DHCP
+  string: Renew
+- label: USE_CHANGES
+  string: Use changes
+- label: ADDR_TYPE_HOSTNAME
+  string: Hostname
+- label: SMB_RECONNECT_REQUIRED
+  string: Select Reconnect in Network Settings to use the SMB server.
+- label: NETWORK_TAILSCALE_CONTROL
+  string: '%d: Cannot refresh the Tailscale network map.'
+- label: NETWORK_TAILSCALE_PEER
+  string: '%d: No usable Tailscale route to the SMB server.'
+- label: NETWORK_TAILSCALE_TUNNEL
+  string: '%d: Cannot open the Tailscale tunnel to the SMB server.'
+- label: NETWORK_TAILSCALE_WIREGUARD
+  string: '%d: DERP connected. WireGuard handshake timed out.'

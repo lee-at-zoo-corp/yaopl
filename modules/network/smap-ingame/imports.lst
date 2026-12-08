@@ -6,8 +6,9 @@ dmacman_IMPORTS_end
 
 thbase_IMPORTS_start
 I_DelayThread
-I_SetAlarm
-I_USec2SysClock
+I_CreateThread
+I_StartThread
+I_DeleteThread
 thbase_IMPORTS_end
 
 smsutils_IMPORTS_start

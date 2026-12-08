@@ -26,6 +26,9 @@ I_GetThreadId
 I_GetSystemTime
 I_SetAlarm
 I_CancelAlarm
+#ifdef EE_TCP_LAN
+I_DelayThread
+#endif
 thbase_IMPORTS_end
 
 thevent_IMPORTS_start
@@ -45,6 +48,10 @@ thsemap_IMPORTS_end
 
 sysclib_IMPORTS_start
 I_strcpy
+#ifdef EE_TCP_LAN
+I_memcpy
+I_memset
+#endif
 sysclib_IMPORTS_end
 
 sysmem_IMPORTS_start
@@ -55,3 +62,11 @@ sysmem_IMPORTS_end
 stdio_IMPORTS_start
 I_printf
 stdio_IMPORTS_end
+
+#ifdef EE_TCP_LAN
+sifman_IMPORTS_start
+I_sceSifSetDma
+I_sceSifDmaStat
+sifman_IMPORTS_end
+
+#endif

@@ -46,6 +46,10 @@ enum ERROR_CODE {
     ERROR_ETH_SMB_OPENSHARE,
     ERROR_ETH_SMB_LISTSHARES,
     ERROR_ETH_SMB_LISTGAMES,
+    ERROR_ETH_TAILSCALE_CONTROL,
+    ERROR_ETH_TAILSCALE_PEER,
+    ERROR_ETH_TAILSCALE_TUNNEL,
+    ERROR_ETH_TAILSCALE_WIREGUARD,
     // Ethernet (hardware) error codes
     ERROR_ETH_LINK_FAIL = 310,
     ERROR_ETH_DHCP_FAIL,
@@ -74,7 +78,11 @@ enum ERROR_CODE {
 
 #define COMPAT_MODE_COUNT 6 // only count modes in use
 
-#define OPL_MOD_STORAGE 0x00097000 //(default) Address of the module storage region
+#ifdef EE_SMB
+#define OPL_MOD_STORAGE 0x00098000 // Allow more EE stack for network startup during an IOP reboot.
+#else
+#define OPL_MOD_STORAGE 0x00097800 // Default start of the module storage region.
+#endif
 
 // minimal inactive frames for cover display, can be pretty low since it means no button is pressed :)
 #define MENU_MIN_INACTIVE_FRAMES 8

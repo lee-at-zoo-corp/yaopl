@@ -49,9 +49,17 @@ unsigned int patch_IOPRP_image(void *ioprp_image, void *cdvdman_module, unsigned
             patch_CDVDFSV((void *)((u8 *)ioprp_image + offset_out), romdir_out);
         else if (!strcmp(romdir_in->fileName, "EESYNC"))
             patch_EESYNC((void *)((u8 *)ioprp_image + offset_out), romdir_out);
-        else {                                                                                                      /* Other modules that should not be tampered with */
-            memcpy((void *)((u8 *)ioprp_image + offset_out), (void *)(IOPRP_img + offset_in), romdir_in->fileSize); /* Copy the file/entry's contents. */
-            romdir_out->fileSize = romdir_in->fileSize;                                                             /* Copy the file size. */
+        else {
+            u8 *destination = (u8 *)ioprp_image + offset_out;
+            unsigned int available = offset_in < size_IOPRP_img ? size_IOPRP_img - offset_in : 0;
+            unsigned int size = romdir_in->fileSize;
+            unsigned int copied = size < available ? size : available;
+            if (copied != 0)
+                memcpy(destination, IOPRP_img + offset_in, copied);
+            // The template omits the empty tail of EXTINFO.
+            if (copied < size)
+                memset(destination + copied, 0, size - copied);
+            romdir_out->fileSize = size;
         }
 
         /* For ALL modules */

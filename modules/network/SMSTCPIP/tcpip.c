@@ -45,6 +45,13 @@
 
 #include <thsemap.h>
 
+#ifdef EE_TCP_LAN
+#include "lwip/timers.h"
+#include "ps2ip_internal.h"
+#include <sysclib.h>
+#include "../common/ee_tcp_bridge.h"
+#endif
+
 static void (*tcpip_init_done)(void *arg) = NULL;
 static void *tcpip_init_done_arg;
 sys_mbox_t g_TCPIPMBox;
@@ -53,6 +60,101 @@ sys_mbox_t g_TCPIPMBox;
 /** The global semaphore to lock the stack. */
 sys_sem_t lock_tcpip_core;
 #endif /* LWIP_TCPIP_CORE_LOCKING */
+
+#ifdef EE_TCP_LAN
+// Route the EE's reserved TCP ports through its IP mailbox. ARP, other TCP
+// connections and UDP continue through the ordinary IOP network stack.
+int eeTcpLanReceive(struct pbuf *packet, struct netif *interface)
+{
+    if (!eeTcpBridgeActive() || interface != netif_default || packet->len < sizeof(struct ip_hdr))
+        return false;
+
+    const struct ip_hdr *ip = packet->payload;
+    unsigned int header = IPH_HL(ip) * 4;
+    if (IPH_V(ip) != 4 || IPH_PROTO(ip) != IP_PROTO_TCP || header < sizeof(*ip) ||
+        header + 4 > packet->len || ip->dest.addr != interface->ip_addr.addr)
+        return false;
+    const uint8_t *tcp = (const uint8_t *)ip + header;
+    unsigned int port = (tcp[2] << 8) | tcp[3];
+    if (port - EE_TCP_LAN_FIRST_PORT >= EE_TCP_LAN_PORT_COUNT)
+        return false;
+
+    unsigned int length = ntohs(IPH_LEN(ip));
+    if (length <= packet->len)
+        eeTcpBridgeReceive(packet->payload, length);
+    pbuf_free(packet);
+    return true;
+}
+
+static bool sendEeTcp(const void *data, unsigned int length)
+{
+    if (netif_default == NULL || length < sizeof(struct ip_hdr))
+        return false;
+    const struct ip_hdr *header = data;
+    struct ip_addr destination = header->dest;
+    struct pbuf *packet = pbuf_alloc(PBUF_LINK, length, PBUF_RAM);
+    if (packet == NULL)
+        return false;
+    memcpy(packet->payload, data, length);
+    err_t result = netif_default->output(netif_default, packet, &destination);
+    pbuf_free(packet);
+    return result == ERR_OK;
+}
+
+static void serviceEeTcp(void)
+{
+    if (!eeTcpBridgeActive())
+        return;
+    // Flush a short burst before waiting for another packet or running a control request.
+    if (!ps2ip_has_queued_input())
+        eeTcpBridgeFlush();
+    eeTcpBridgeDrain(sendEeTcp);
+}
+
+static void pollEeTcp(void *unused)
+{
+    (void)unused;
+    serviceEeTcp();
+    if (eeTcpBridgeActive())
+        sys_timeout(2, pollEeTcp, NULL);
+}
+
+struct EeTcpLanRequest
+{
+    uint32_t ring;
+    int result;
+    sys_sem_t done;
+};
+
+static void setEeTcpLanRing(void *argument)
+{
+    struct EeTcpLanRequest *request = argument;
+    sys_untimeout(pollEeTcp, NULL);
+    request->result = eeTcpBridgeSetRing(request->ring);
+    pollEeTcp(NULL);
+    sys_sem_signal(request->done);
+}
+
+int eeTcpLanSetRing(uint32_t address)
+{
+    struct tcpip_msg *msg = memp_malloc(MEMP_TCPIP_MSG);
+    if (msg == NULL)
+        return -1;
+    struct EeTcpLanRequest request = {.ring = address, .done = sys_sem_new(0)};
+    if (request.done < 0) {
+        memp_free(MEMP_TCPIP_MSG, msg);
+        return -1;
+    }
+
+    msg->type = TCPIP_MSG_CALLBACK;
+    msg->msg.cb.f = setEeTcpLanRing;
+    msg->msg.cb.ctx = &request;
+    sys_mbox_post(g_TCPIPMBox, msg);
+    sys_sem_wait(request.done);
+    sys_sem_free(request.done);
+    return request.result;
+}
+#endif
 
 static void tcpip_thread(void *arg)
 {
@@ -89,6 +191,18 @@ static void tcpip_thread(void *arg)
             case TCPIP_MSG_INPUT:
                 ip_input(msg->msg.inp.p, msg->msg.inp.netif);
                 break;
+#ifdef TAILSCALE_LEGACY_IP
+            case TCPIP_MSG_INPUT_BATCH: {
+                struct pbuf *packet = msg->msg.inp.p;
+                do {
+                    struct pbuf *next = packet->next;
+                    packet->next = NULL;
+                    ip_input(packet, msg->msg.inp.netif);
+                    packet = next;
+                } while (packet != NULL);
+                break;
+            }
+#endif
 #endif /* !LWIP_TCPIP_CORE_LOCKING_INPUT */
 
             case TCPIP_MSG_CALLBACK:
@@ -98,6 +212,9 @@ static void tcpip_thread(void *arg)
         } /* end switch */
 
         memp_free(MEMP_TCPIP_MSG, msg);
+#ifdef EE_TCP_LAN
+        serviceEeTcp();
+#endif
 
     } /* end while */
 
@@ -133,6 +250,29 @@ err_t tcpip_input(struct pbuf *p, struct netif *inp)
 #endif /* LWIP_TCPIP_CORE_LOCKING_INPUT */
 
 } /* end tcpip_input */
+
+#ifdef TAILSCALE_LEGACY_IP
+// Each buffer in this list holds one complete IP packet. This call takes ownership.
+err_t tcpip_input_batch(struct pbuf *packets, struct netif *netif)
+{
+    struct tcpip_msg *msg = memp_malloc(MEMP_TCPIP_MSG);
+    if (msg == NULL) {
+        do {
+            struct pbuf *next = packets->next;
+            packets->next = NULL;
+            pbuf_free(packets);
+            packets = next;
+        } while (packets != NULL);
+        return ERR_MEM;
+    }
+
+    msg->type = TCPIP_MSG_INPUT_BATCH;
+    msg->msg.inp.p = packets;
+    msg->msg.inp.netif = netif;
+    sys_mbox_post(g_TCPIPMBox, msg);
+    return ERR_OK;
+}
+#endif
 
 void tcpip_apimsg(struct api_msg *apimsg)
 {

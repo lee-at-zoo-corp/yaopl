@@ -4,6 +4,7 @@
 #include "include/lang.h"
 #include "include/gui.h"
 #include "include/guigame.h"
+#include "include/textures.h"
 
 #include <stdio.h>
 
@@ -31,6 +32,7 @@ struct UIItem diaNetConfig[] = {
     {UI_LABEL, 0, 1, 1, -1, -40, 0, {.label = {NULL, _STR_IP_ADDRESS_TYPE}}},
     {UI_SPACER},
     {UI_ENUM, NETCFG_PS2_IP_ADDR_TYPE, 1, 1, -1, 0, 0, {.intvalue = {0, 0}}},
+    {UI_ICON_LABEL, NETCFG_DHCP_PROMPT, 0, 0, -1, 0, 0, {.iconLabel = {CROSS_ICON, _STR_RENEW_DHCP}}},
     {UI_BREAK},
 
     // ---- IP address ----
@@ -79,6 +81,10 @@ struct UIItem diaNetConfig[] = {
     {UI_INT, NETCFG_PS2_DNS_2, 1, 1, -1, 0, 0, {.intvalue = {0, 0, 0, 255}}},
     {UI_LABEL, 0, 1, 1, -1, 0, 0, {.label = {".", -1}}},
     {UI_INT, NETCFG_PS2_DNS_3, 1, 1, -1, 0, 0, {.intvalue = {1, 1, 0, 255}}},
+#ifdef TAILSCALE
+    {UI_BREAK},
+    {UI_BUTTON, NETCFG_TAILSCALE, 1, 1, -1, 0, 0, {.label = {NULL, -1}}},
+#endif
     {UI_SPLITTER},
 
     //  ---- SMB Server ----
@@ -93,6 +99,7 @@ struct UIItem diaNetConfig[] = {
     {UI_LABEL, 0, 1, 1, -1, -40, 0, {.label = {NULL, _STR_ADDRESS}}},
     {UI_SPACER},
     {UI_STRING, NETCFG_SHARE_NB_ADDR, 1, 0, -1, 0, 0, {.stringvalue = {"", "", NULL}}},
+    {UI_BUTTON, NETCFG_SHARE_HOSTNAME, 1, 0, -1, 0, 0, {.label = {NULL, -1}}},
     {UI_INT, NETCFG_SHARE_IP_ADDR_0, 1, 1, -1, 0, 0, {.intvalue = {192, 192, 0, 255}}},
     {UI_LABEL, NETCFG_SHARE_IP_ADDR_DOT_0, 1, 1, -1, 0, 0, {.label = {".", -1}}},
     {UI_INT, NETCFG_SHARE_IP_ADDR_1, 1, 1, -1, 0, 0, {.intvalue = {168, 168, 0, 255}}},
@@ -106,7 +113,7 @@ struct UIItem diaNetConfig[] = {
     {UI_SPACER},
     {UI_INT, NETCFG_SHARE_PORT, 1, 1, -1, 0, 0, {.intvalue = {445, 445, 0, 65353}}},
     {UI_BREAK},
-
+    {UI_BUTTON, NETCFG_RECONNECT, 1, 1, -1, 0, 0, {.label = {NULL, _STR_RECONNECT}}},
     {UI_BREAK},
 
     //  ---- SMB share name ----
@@ -127,9 +134,7 @@ struct UIItem diaNetConfig[] = {
 
     // buttons
     {UI_BREAK},
-    {UI_BUTTON, NETCFG_OK, 1, 1, -1, 0, 0, {.label = {NULL, -1}}},
-    {UI_SPACER},
-    {UI_BUTTON, NETCFG_RECONNECT, 1, 1, -1, 0, 0, {.label = {NULL, _STR_RECONNECT}}},
+    {UI_BUTTON, NETCFG_OK, 1, 1, -1, 0, 0, {.label = {NULL, _STR_USE_CHANGES}}},
     {UI_BREAK},
 
     // end of dialog

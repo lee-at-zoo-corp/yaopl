@@ -18,6 +18,7 @@
 
 /* Please keep these in alphabetical order!  */
 #include "ioman.h"
+#include "sifman.h"
 #include "stdio.h"
 #include "sysclib.h"
 #include "thbase.h"

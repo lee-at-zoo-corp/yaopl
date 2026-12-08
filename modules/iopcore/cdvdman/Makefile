@@ -1,4 +1,4 @@
-IOP_OBJS = cdvdman.o ioops.o ncmd.o scmd.o searchfile.o streaming.o ioplib_util.o smsutils.o imports.o exports.o ../../isofs/zso.o ../../isofs/lz4.o
+IOP_OBJS = cdvdman.o ioops.o ncmd.o scmd.o searchfile.o streaming.o ioplib_util.o smsutils.o imports.o exports.o zso.o lz4.o
 USE_DEV9 ?= 0
 
 ifeq ($(USE_HDD),1)
@@ -22,7 +22,7 @@ endif
 ifeq ($(USE_SMB),1)
 IOP_BIN  = smb_cdvdman.irx
 IOP_OBJS_DIR = obj.smb/
-IOP_OBJS += device-smb.o smb.o
+IOP_OBJS += device-smb.o smb.o smb_protocol.o ee_smb_client.o smbauth.o des.o md4.o
 IOP_CFLAGS += -DSMB_DRIVER
 USE_DEV9 = 1
 IOP_INCS += -I../../network/common
@@ -81,6 +81,17 @@ IOP_OBJS += dev9.o
 IOP_CFLAGS += -D__USE_DEV9
 endif
 
+# Compile the shared sources into each variant's own object directory.
+IOP_OBJS_DIR ?= obj/
+$(addprefix $(IOP_OBJS_DIR),zso.o lz4.o): $(IOP_OBJS_DIR)%.o: ../../isofs/%.c
+	$(DIR_GUARD)
+	$(IOP_C_COMPILE) -c $< -o $@
+
+ifeq ($(USE_SMB),1)
+$(addprefix $(IOP_OBJS_DIR),smbauth.o des.o md4.o): $(IOP_OBJS_DIR)%.o: ../../network/smbinit/%.c
+	$(DIR_GUARD)
+	$(IOP_C_COMPILE) -c $< -o $@
+endif
+
 include $(PS2SDK)/Defs.make
 include ../../Rules.bin.make
-include $(PS2SDK)/samples/Makefile.iopglobal

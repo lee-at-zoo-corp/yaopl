@@ -5,10 +5,9 @@ IOP_BIN = usbd_mini.irx
 IOP_OBJS = hcd.o hub.o interface.o mem.o usbd.o usbio.o driver.o imports.o exports.o
 
 USBD_DIR = ps2sdk/iop/usb/usbd/
+IOP_SRC_DIR = $(USBD_DIR)src/
 IOP_CFLAGS += -DMINI_DRIVER
 IOP_INCS += -I$(USBD_DIR)src/ -I$(USBD_DIR)include/
 
 include $(PS2SDK)/Defs.make
 include ../../Rules.bin.make
-IOP_SRC_DIR = $(USBD_DIR)src/
-include $(PS2SDK)/samples/Makefile.iopglobal

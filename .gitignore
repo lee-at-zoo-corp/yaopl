@@ -46,6 +46,9 @@ asm/*.c
 # 3rd party
 #
 *modules/network/lwNBD
+/modules/network/smbman/ps2sdk/
+/modules/network/smbman/obj/
+!/modules/network/smbman/smb-sockets.patch
 *thirdparty/clang-format-lint-action
 
 # language
@@ -64,3 +67,13 @@ tmp/
 # Patches that the download scripts apply to the fetched sources
 !/modules/network/udpbd-info-retry.diff
 !/modules/network/udpbd-refused-write.diff
+
+/modules/network/tailscale/microlink/
+/modules/network/tailscale/cjson/
+/modules/network/tailscale/qrcode/
+/modules/network/tailscale/bearssl/
+/modules/network/tailscale/bearssl-fetch.*/
+/modules/network/tailscale/puff/
+/modules/network/tailscale/puff-fetch.*/
+/modules/network/tailscale/iop/obj.legacy/
+/modules/network/tailscale/iop/obj.menu/

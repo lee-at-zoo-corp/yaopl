@@ -221,12 +221,14 @@ DECLARE_EXPORT_TABLE(oplutils, 1, 2)
 END_EXPORT_TABLE
 
 #ifdef SMB_DRIVER
-DECLARE_EXPORT_TABLE(oplsmb, 1, 1)
+DECLARE_EXPORT_TABLE(oplsmb, 1, 3)
 	DECLARE_EXPORT(_retonly)
 	DECLARE_EXPORT(_retonly)
 	DECLARE_EXPORT(_retonly)
 	DECLARE_EXPORT(_retonly)
 	DECLARE_EXPORT(smb_NegotiateProt)
+	DECLARE_EXPORT(smb_EnableEeClient)
+	DECLARE_EXPORT(smb_ConfigureEeLan)
 END_EXPORT_TABLE
 #endif
 

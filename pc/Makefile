@@ -14,4 +14,6 @@ clean:
 	make -C opl2iso clean
 	make -C genvmc clean
 
-rebuild: clean all
+rebuild:
+	$(MAKE) clean
+	$(MAKE) all

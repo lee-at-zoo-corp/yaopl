@@ -1,11 +1,9 @@
 sysclib_IMPORTS_start
-I_strncpy
-I_memcpy
-I_memset
-I_toupper
-I_strlen
+I_strtoul
 sysclib_IMPORTS_end
 
 oplsmb_IMPORTS_start
 I_smb_NegotiateProt
+I_smb_EnableEeClient
+I_smb_ConfigureEeLan
 oplsmb_IMPORTS_end

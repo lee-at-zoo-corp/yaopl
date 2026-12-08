@@ -5,6 +5,7 @@
 #include <intrman.h>
 #include <loadcore.h>
 #include <modload.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <sysclib.h>
 #include <thbase.h>
@@ -23,6 +24,8 @@
 
 extern struct SmapDriverData SmapDriverData;
 
+static volatile bool tx_dma_in_progress;
+
 static inline int CopyToFIFOWithDMA(volatile u8 *smap_regbase, void *buffer, int length)
 {
     int NumBlocks;
@@ -31,7 +34,10 @@ static inline int CopyToFIFOWithDMA(volatile u8 *smap_regbase, void *buffer, int
     /*  Non-Sony: the original block size was (32*4 = 128) bytes.
         However, that resulted in slightly lower performance due to the IOP needing to copy more data. */
     if ((NumBlocks = length >> 6) > 0) {
-        if (SpdDmaTransfer(1, buffer, NumBlocks << 16 | 0x10, DMAC_FROM_MEM) >= 0) {
+        tx_dma_in_progress = true;
+        int dma_result = SpdDmaTransfer(1, buffer, NumBlocks << 16 | 0x10, DMAC_FROM_MEM);
+        tx_dma_in_progress = false;
+        if (dma_result >= 0) {
             result = NumBlocks << 6;
         } else
             result = 0;
@@ -49,11 +55,12 @@ static inline int CopyFromFIFOWithDMA(volatile u8 *smap_regbase, void *buffer, i
 
     // Attempt to steal the DMA channel from the DEV9 module.
     if ((result = length / 64) > 0) {
+        // RX runs in an interrupt and can preempt TX while it owns the channel.
+        // Leave the DMA registers alone and let the caller read the RX FIFO directly.
+        if (tx_dma_in_progress || (dmac_ch_get_chcr(IOP_DMAC_DEV9) & DMAC_CHCR_TR))
+            return 0;
+
         OldDMACtrl = SPD_REG16(SPD_R_DMA_CTRL);
-
-        while (dmac_ch_get_chcr(IOP_DMAC_DEV9) & DMAC_CHCR_TR) {
-        }
-
         SPD_REG16(SPD_R_DMA_CTRL) = 7; // SPEED revision 17 (ES2) and above only.
 
         SMAP_REG16(SMAP_R_RXFIFO_SIZE) = result;
@@ -197,7 +204,7 @@ int SMAPSendPacket(const void *data, unsigned int length)
         while (SMAP_EMAC3_GET(SMAP_R_EMAC3_TxMODE0) & SMAP_E3_TX_GNP_0) {
         };
 
-        BD_data_ptr = SMAP_REG16(SMAP_R_TXFIFO_WR_PTR);
+        BD_data_ptr = SMAP_REG16(SMAP_R_TXFIFO_WR_PTR) + SMAP_TX_BASE;
         BD_ptr = &tx_bd[SmapDriverData.TxBDIndex % SMAP_BD_MAX_ENTRY];
 
         if ((result = CopyToFIFOWithDMA(SmapDriverData.smap_regbase, (void *)data, length)) > 0) {

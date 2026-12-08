@@ -5,6 +5,13 @@ Loader (OPL) before the fork.
 
 ## Unreleased
 
+- Load games from an SMB share over Tailscale. Choose **Use Tailscale** in Network Settings and scan the QR
+  code to sign in. YAOPL remembers the PS2's identity and can fall back to a DERP relay. (37c86c15, 8e293f4e)
+- Renew DHCP, reconnect to an SMB share, or set the SMB server by hostname in Network Settings. (37c86c15,
+  8e293f4e)
+- SMB reads ahead during gameplay over Tailscale. Builds with `EE_SMB=1` also run in-game TCP and SMB on the
+  Emotion Engine for LAN and Tailscale connections. (8e293f4e, f4a68369)
+- Skip ATA initialization when no disk is attached, so startup can continue without an HDD. (8e293f4e)
 - GUI: A cover or theme image far larger than the menu can show (over 1024 pixels wide or high) is refused
   before it takes megabytes of memory. (07c868d2)
 - GUI: A cover or theme image that is cut short or damaged no longer loses up to 1.4 MiB of memory each time

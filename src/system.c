@@ -24,10 +24,17 @@
 #include "include/extern_irx.h"
 #include "../ee_core/include/modules.h"
 #include "../ee_core/include/coreconfig.h"
+#include "../modules/network/common/ee_tcp.h"
 #include <osd_config.h>
 #include "include/pggsm.h"
 #include "include/cheatman.h"
 #include "include/xparam.h"
+
+#ifdef TAILSCALE
+#include "../include/sif_dma.h"
+#include "../modules/iopcore/common/cdvd_config.h"
+#include "../modules/network/tailscale/unpack/unpack.h"
+#endif
 
 #ifdef PADEMU
 #include <libds34bt.h>
@@ -145,6 +152,18 @@ int sysLoadModuleBuffer(void *buffer, int size, int argc, char *argv)
 exit:
     SignalSema(sysLoadModuleLock);
     return ret;
+}
+
+int sysBindRpc(SifRpcClientData_t *client, unsigned int service)
+{
+    const unsigned int bind_attempts = 100;
+    const unsigned int bind_delay_us = 10000;
+    for (unsigned int i = 0; i < bind_attempts; i++) {
+        if (SifBindRpc(client, service, 0) >= 0 && client->server != NULL)
+            return 0;
+        usleep(bind_delay_us);
+    }
+    return -ETIMEDOUT;
 }
 
 #define OPL_SIF_CMD_BUFF_SIZE 1
@@ -405,6 +424,9 @@ void sysExecExit(void)
 #define CORE_IRX_MMCE   0x200
 #define CORE_IRX_UDPBD  0x400
 
+// End of the low module storage region in ee_core/linkfile.
+#define OPL_LOW_MODULE_STORAGE_END 0x000D0000u
+
 typedef struct
 {
     char *game;
@@ -471,11 +493,39 @@ static void *GetModStorageLocation(const char *startup, unsigned compatFlags)
     return ((void *)OPL_MOD_STORAGE);
 }
 
-static unsigned int sendIrxKernelRAM(const char *startup, const char *mode_str, unsigned int modules, void *ModuleStorage, int size_cdvdman_irx, void **cdvdman_irx, int size_mcemu_irx, void **mcemu_irx)
+#ifdef TAILSCALE
+static void *packSmbIopImage(const void *cdvdman, unsigned int module_size, unsigned int settings_offset, unsigned int *image_size)
+{
+    const unsigned int settings_size = sizeof(struct cdvdman_settings_smb);
+    if (settings_offset > module_size || settings_size > module_size - settings_offset)
+        return NULL;
+
+    // Copy whole DMA quadwords from the patched module, including the bytes
+    // around the settings. Those bytes are unchanged in the packed image.
+    unsigned int patch_start = settings_offset / SIF_DMA_ALIGNMENT * SIF_DMA_ALIGNMENT;
+    unsigned int patch_size = SIF_DMA_ROUND_UP(settings_offset + settings_size - patch_start);
+    const PackedIopImageHeader *template = (const void *)smb_ioprp;
+    if (patch_size > module_size - patch_start || template->patch_offset + patch_start > template->unpacked_size ||
+        patch_size > template->unpacked_size - (template->patch_offset + patch_start))
+        return NULL;
+
+    void *image = malloc(size_smb_ioprp + patch_size);
+    if (image == NULL)
+        return NULL;
+
+    memcpy(image, smb_ioprp, size_smb_ioprp);
+    memcpy((u8 *)image + size_smb_ioprp, (const u8 *)cdvdman + patch_start, patch_size);
+    ((PackedIopImageHeader *)image)->patch_offset += patch_start;
+    *image_size = size_smb_ioprp + patch_size;
+    return image;
+}
+#endif
+
+static unsigned int sendIrxKernelRAM(const char *startup, const char *mode_str, unsigned int modules, void *ModuleStorage, int size_cdvdman_irx, void **cdvdman_irx, int size_mcemu_irx, void **mcemu_irx, const struct TailscaleGameLaunch *tailscale)
 { // Send IOP modules that core must use to Kernel RAM
     irxtab_t *irxtable;
     irxptr_t *irxptr_tab;
-    void *irxptr, *ioprp_image;
+    void *irxptr, *ioprp_image = NULL;
     int i, modcount;
     unsigned int curIrxSize, size_ioprp_image, total_size;
 
@@ -498,10 +548,17 @@ static unsigned int sendIrxKernelRAM(const char *startup, const char *mode_str, 
 
     irxtable = (irxtab_t *)ModuleStorage;
     irxptr_tab = (irxptr_t *)((unsigned char *)irxtable + sizeof(irxtab_t));
-    size_ioprp_image = size_IOPRP_img + size_cdvdman_irx + size_cdvdfsv_irx + size_eesync_irx + 256;
-    LOG("IOPRP image size calculated: %d\n", size_ioprp_image);
-    ioprp_image = malloc(size_ioprp_image);
-    size_ioprp_image = patch_IOPRP_image(ioprp_image, cdvdman_irx, size_cdvdman_irx);
+#ifdef TAILSCALE
+    const bool tailnet_smb = tailscale != NULL;
+    if (tailnet_smb)
+        ioprp_image = packSmbIopImage(cdvdman_irx, size_cdvdman_irx, tailscale->cdvdman_settings_offset, &size_ioprp_image);
+#endif
+    if (ioprp_image == NULL) {
+        size_ioprp_image = size_IOPRP_img + size_cdvdman_irx + size_cdvdfsv_irx + size_eesync_irx + 256;
+        LOG("IOPRP image size calculated: %d\n", size_ioprp_image);
+        ioprp_image = malloc(size_ioprp_image);
+        size_ioprp_image = patch_IOPRP_image(ioprp_image, cdvdman_irx, size_cdvdman_irx);
+    }
     LOG("IOPRP image size actual:     %d\n", size_ioprp_image);
 
     modcount = 0;
@@ -565,12 +622,40 @@ static unsigned int sendIrxKernelRAM(const char *startup, const char *mode_str, 
         irxptr_tab[modcount++].ptr = (void *)&udpbd_irx;
     }
     if (modules & CORE_IRX_ETH) {
-        irxptr_tab[modcount].info = size_smap_ingame_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMAP);
-        irxptr_tab[modcount++].ptr = (void *)&smap_ingame_irx;
-        irxptr_tab[modcount].info = size_ingame_smstcpip_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMSTCPIP);
-        irxptr_tab[modcount++].ptr = (void *)&ingame_smstcpip_irx;
+#ifdef EE_SMB
+#ifdef TAILSCALE
+        if (tailnet_smb) {
+            irxptr_tab[modcount].info = size_tailscale_smap_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMAP);
+            irxptr_tab[modcount++].ptr = (void *)&tailscale_smap_irx;
+        } else
+#endif
+#endif
+        {
+            irxptr_tab[modcount].info = size_smap_ingame_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMAP);
+            irxptr_tab[modcount++].ptr = (void *)&smap_ingame_irx;
+        }
+#ifdef TAILSCALE
+        if (tailnet_smb) {
+            irxptr_tab[modcount].info = size_tailscale_unpack_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_UNPACK);
+            irxptr_tab[modcount++].ptr = (void *)&tailscale_unpack_irx;
+            irxptr_tab[modcount].info = size_tailscale_smstcpip_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMSTCPIP);
+            irxptr_tab[modcount++].ptr = (void *)&tailscale_smstcpip_irx;
+        } else
+#endif
+        {
+            irxptr_tab[modcount].info = size_ingame_smstcpip_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMSTCPIP);
+            irxptr_tab[modcount++].ptr = (void *)&ingame_smstcpip_irx;
+        }
     }
     if (modules & CORE_IRX_SMB) {
+#ifdef TAILSCALE
+        if (tailnet_smb) {
+            irxptr_tab[modcount].info = size_tailscale_ingame_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_TAILSCALE);
+            irxptr_tab[modcount++].ptr = (void *)&tailscale_ingame_irx;
+        }
+#endif
+        // Authentication is part of CDVDMAN's boot image. Load this small
+        // session entry module directly to avoid an unpacker RPC after the tunnel starts.
         irxptr_tab[modcount].info = size_smbinit_irx | SET_OPL_MOD_ID(OPL_MODULE_ID_SMBINIT);
         irxptr_tab[modcount++].ptr = (void *)&smbinit_irx;
     }
@@ -840,7 +925,7 @@ void sysPrintEECoreConfig(struct EECoreConfig_t *config)
 }
 #endif
 
-void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdvdman_irx, void **cdvdman_irx, int size_mcemu_irx, void **mcemu_irx, int EnablePS2Logo, unsigned int compatflags)
+void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdvdman_irx, void **cdvdman_irx, int size_mcemu_irx, void **mcemu_irx, int EnablePS2Logo, unsigned int compatflags, const struct TailscaleGameLaunch *tailscale)
 {
     unsigned int modules, ModuleStorageSize;
     void *ModuleStorage, *ModuleStorageEnd;
@@ -895,9 +980,27 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
         modules |= CORE_IRX_VMC;
 
     LOG("SYSTEM LaunchLoaderElf loading modules\n");
-    ModuleStorageSize = (sendIrxKernelRAM(filename, mode_str, modules, ModuleStorage, size_cdvdman_irx, cdvdman_irx, size_mcemu_irx, mcemu_irx) + 0x3F) & ~0x3F;
+    ModuleStorageSize = (sendIrxKernelRAM(filename, mode_str, modules, ModuleStorage, size_cdvdman_irx, cdvdman_irx, size_mcemu_irx, mcemu_irx, tailscale) + 0x3F) & ~0x3F;
 
     ModuleStorageEnd = (void *)((u8 *)ModuleStorage + ModuleStorageSize);
+    bool use_ee_smb = false;
+#ifdef TAILSCALE
+    const TailscalePeer *tailscale_peer = tailscale != NULL ? tailscale->peer : NULL;
+    TailscaleCryptoWorkspace *crypto_workspace = NULL;
+
+    if (tailscale_peer != NULL && (uintptr_t)ModuleStorage == OPL_MOD_STORAGE &&
+        (uintptr_t)ModuleStorageEnd <= OPL_LOW_MODULE_STORAGE_END - sizeof(*crypto_workspace)) {
+        crypto_workspace = ModuleStorageEnd;
+        ModuleStorageEnd = (u8 *)ModuleStorageEnd + sizeof(*crypto_workspace);
+    }
+#endif
+#ifdef EE_SMB
+    if (!strcmp(mode_str, "ETH_MODE") && size_mcemu_irx == 0 &&
+        (uintptr_t)ModuleStorage == OPL_MOD_STORAGE && (uintptr_t)ModuleStorageEnd <= EE_TCP_SECTION_ADDRESS) {
+        use_ee_smb = true;
+        ModuleStorageEnd = (void *)EE_TCP_SECTION_END;
+    }
+#endif
 
     // NB: LOADER.ELF is embedded
     boot_elf = (u8 *)&eecore_elf;
@@ -955,7 +1058,18 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
     config->GameModeDesc[CORE_GAME_MODE_DESC_MAX_LEN - 1] = '\0';
 
     config->MMCEIGRSettings = mmceIGRSlots();
+#ifdef TAILSCALE
+    if (tailscale_peer != NULL) {
+        config->useTailscale = 1;
+        config->tailscaleCryptoWorkspace = crypto_workspace;
+        config->tailscalePeer = *tailscale_peer;
+    }
+#endif
 
+    config->useEeSmb = use_ee_smb;
+    memcpy(&config->eeTcpLocal, local_ip_address, sizeof(config->eeTcpLocal));
+    memcpy(&config->eeTcpNetmask, local_netmask, sizeof(config->eeTcpNetmask));
+    memcpy(&config->eeTcpGateway, local_gateway, sizeof(config->eeTcpGateway));
     config->EnableDebug = gEnableDebug;
     config->HDDSpindown = gHDDSpindown;
     config->g_ps2_ETHOpMode = gETHOpMode;
@@ -1030,7 +1144,9 @@ void sysLaunchLoaderElf(const char *filename, const char *mode_str, int size_cdv
     FlushCache(2);
 
     for (i = 0; i < eh->phnum; i++) {
-        if (eph[i].type != ELF_PT_LOAD)
+        if (eph[i].type != ELF_PT_LOAD || eph[i].memsz == 0)
+            continue;
+        if ((uintptr_t)eph[i].vaddr == EE_TCP_SECTION_ADDRESS && !use_ee_smb)
             continue;
 
         pdata = (void *)((u8 *)boot_elf + eph[i].offset);
