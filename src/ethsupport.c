@@ -129,6 +129,15 @@ static bool ethSMBSessionMatches(void)
     return smbSessionActive && ethSMBSettingsMatch(&smbConnectedSettings);
 }
 
+static bool ethSMBConnectionCancelled(void)
+{
+#ifdef TAILSCALE
+    return tailscaleDisconnecting();
+#else
+    return false;
+#endif
+}
+
 static int ethResolveSMB(const SMBSettings *settings, u8 address[4])
 {
 #ifdef TAILSCALE
@@ -183,6 +192,8 @@ static void ethSMBConnect(void)
     SMBSettings settings;
     smbSessionActive = false;
     ethReadSMBSettings(&settings);
+    if (ethSMBConnectionCancelled())
+        return;
 
     if (settings.prefix[0] != '\0')
         sprintf(ethPrefix, "%s%s\\", ethBase, settings.prefix);
@@ -191,6 +202,8 @@ static void ethSMBConnect(void)
 
     // open tcp connection with the server / logon to SMB server
     result = ethResolveSMB(&settings, share_ip_address);
+    if (ethSMBConnectionCancelled())
+        return;
     if (result != 0) {
         gNetworkStartup = result;
         return;
@@ -224,12 +237,16 @@ static void ethSMBConnect(void)
         openshare.PasswordType = NO_PASSWORD;
     }
 
+    if (ethSMBConnectionCancelled())
+        return;
     result = fileXioDevctl(ethBase, SMB_DEVCTL_LOGON, (void *)&logon, sizeof(logon), NULL, 0);
 #ifdef TAILSCALE
     if (result == -SMB_DEVCTL_LOGON_ERR_CONN && settings.overlay &&
-        tailscaleRetrySmbOverDerp(share_ip_address, settings.port))
+        tailscaleRetrySmbOverDerp(share_ip_address, settings.port) && !ethSMBConnectionCancelled())
         result = fileXioDevctl(ethBase, SMB_DEVCTL_LOGON, (void *)&logon, sizeof(logon), NULL, 0);
 #endif
+    if (ethSMBConnectionCancelled())
+        return;
     if (result >= 0) {
         // SMB server alive test
         strcpy(echo.echo, "ALIVE ECHO TEST");
@@ -240,12 +257,17 @@ static void ethSMBConnect(void)
                 pc_ip[i] = share_ip_address[i];
         }
 
-        if (fileXioDevctl(ethBase, SMB_DEVCTL_ECHO, (void *)&echo, sizeof(echo), NULL, 0) >= 0) {
+        result = fileXioDevctl(ethBase, SMB_DEVCTL_ECHO, (void *)&echo, sizeof(echo), NULL, 0);
+        if (ethSMBConnectionCancelled())
+            return;
+        if (result >= 0) {
             gNetworkStartup = ERROR_ETH_SMB_OPENSHARE;
 
             if (settings.share[0] != '\0') {
                 strcpy(openshare.ShareName, settings.share);
                 if (fileXioDevctl(ethBase, SMB_DEVCTL_OPENSHARE, (void *)&openshare, sizeof(openshare), NULL, 0) < 0)
+                    return;
+                if (ethSMBConnectionCancelled())
                     return;
                 gNetworkStartup = 0;
             }
@@ -266,6 +288,14 @@ static void ethSMBDisconnect(void)
     // Logoff also closes the share and releases the socket on failure.
     fileXioDevctl(ethBase, SMB_DEVCTL_LOGOFF, NULL, 0, NULL, 0);
 }
+
+#ifdef TAILSCALE
+void ethCloseSMB(void)
+{
+    if (smbModulesLoaded)
+        ethSMBDisconnect();
+}
+#endif
 
 static void EthStatusCheckCb(s32 alarm_id, u16 time, void *common)
 {
@@ -349,10 +379,14 @@ static void ethInitSMB(void)
 {
     int ret;
 
+    if (ethSMBConnectionCancelled())
+        return;
     WaitSema(ethInitSemaID);
     ret = ethInitApplyConfig(false);
     SignalSema(ethInitSemaID);
 
+    if (ethSMBConnectionCancelled())
+        return;
     if (ret != 0) {
         ethDisplayErrorStatus();
         return;
@@ -360,6 +394,8 @@ static void ethInitSMB(void)
 
     // connect
     ethSMBConnect();
+    if (ethSMBConnectionCancelled())
+        return;
 
     if (gNetworkStartup == 0 && ethSMBSessionMatches()) {
         // update Themes
@@ -925,6 +961,18 @@ static void ethLaunchGame(item_list_t *itemList, int id, config_set_t *configSet
 
     if (configGetStrCopy(configSet, CONFIG_ITEM_ALTSTARTUP, filename, sizeof(filename)) == 0)
         strcpy(filename, game->startup);
+
+    struct TailscaleGameLaunch launch = {.cdvdman_settings_offset = i};
+#ifdef TAILSCALE
+    TailscalePeer game_peer;
+    if (connection.overlay) {
+        if (!tailscalePrepareGamePeer(smbServerIP, connection.port, &game_peer)) {
+            guiMsgBox(_l(_STR_SMB_RECONNECT_REQUIRED), 0, NULL);
+            return;
+        }
+        launch.peer = &game_peer;
+    }
+#endif
     deinit(NO_EXCEPTION, ETH_MODE); // CAREFUL: deinit will call ethCleanUp, so ethGames/game will be freed
 
     settings->common.fakemodule_flags |= FAKE_MODULE_FLAG_DEV9;
@@ -933,7 +981,7 @@ static void ethLaunchGame(item_list_t *itemList, int id, config_set_t *configSet
     // Size the ZSO cache and the read-ahead buffer for Tailscale ISOs.
     settings->common.zso_cache = smbCacheSize;
 
-    sysLaunchLoaderElf(filename, "ETH_MODE", size_smb_cdvdman_irx, smb_cdvdman_irx, size_mcemu_irx, smb_mcemu_irx, EnablePS2Logo, compatmask);
+    sysLaunchLoaderElf(filename, "ETH_MODE", size_smb_cdvdman_irx, smb_cdvdman_irx, size_mcemu_irx, smb_mcemu_irx, EnablePS2Logo, compatmask, launch.peer != NULL ? &launch : NULL);
 }
 
 static config_set_t *ethGetConfig(item_list_t *itemList, int id)

@@ -21,7 +21,8 @@ TailscaleIdentityStatus tailscaleIdentityStatus(void);
 // A seed is needed only when the settings device has no saved identity.
 const char *tailscaleConnect(const uint8_t seed[32], bool (*show_login)(const char *url, unsigned int checks, const char *status),
                             void (*show_address_pending)(void));
-void tailscaleDisconnect(void);
+bool tailscaleDisconnect(void);
+bool tailscaleDisconnecting(void);
 
 typedef enum {
     TAILSCALE_SMB_READY,
@@ -35,6 +36,6 @@ TailscaleSmbStatus tailscaleSelectSmb(const uint8_t remote[4], uint16_t port);
 TailscaleSmbStatus tailscaleSelectSmbHostname(const char *hostname, uint16_t port, uint8_t remote[4]);
 bool tailscaleRetrySmbOverDerp(const uint8_t remote[4], uint16_t port);
 bool tailscaleSmbReady(const uint8_t remote[4], uint16_t port);
-bool tailscaleGamePeer(TailscalePeer *peer);
+bool tailscalePrepareGamePeer(const uint8_t remote[4], uint16_t port, TailscalePeer *peer);
 
 #endif

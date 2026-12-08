@@ -554,11 +554,13 @@ do_connect(struct api_msg_msg *msg)
 #endif
 #if LWIP_TCP
         case NETCONN_TCP:
-            /*    tcp_arg(msg->conn->pcb.tcp, msg->conn);*/
             setup_tcp(msg->conn);
-            tcp_connect(msg->conn->pcb.tcp, msg->msg.bc.ipaddr, msg->msg.bc.port,
-                        do_connected);
-/*tcp_output(msg->conn->pcb.tcp);*/
+            // Only a queued SYN can complete through the connected or error callback.
+            msg->conn->err = tcp_connect(msg->conn->pcb.tcp, msg->msg.bc.ipaddr, msg->msg.bc.port,
+                                         do_connected);
+            if (msg->conn->err != ERR_OK)
+                TCPIP_APIMSG_ACK(msg->conn->mbox);
+            break;
 #endif
 
         default:

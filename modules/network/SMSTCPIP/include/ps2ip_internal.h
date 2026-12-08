@@ -34,5 +34,8 @@ int ps2ip_getconfig(char *netif_name, t_ip_info *ip_info);
 #define I_ps2ip_getconfig DECLARE_IMPORT(21, ps2ip_getconfig)
 err_t ps2ip_input(struct pbuf *pBuf, struct netif *pNetIF);
 #define I_ps2ip_input DECLARE_IMPORT(22, ps2ip_input)
+#ifdef EE_TCP_LAN
+int ps2ip_has_queued_input(void);
+#endif
 
 #endif // !defined(IOP_PS2IP_INTERNAL_H)

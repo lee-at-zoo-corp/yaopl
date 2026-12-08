@@ -12,16 +12,38 @@
 #include "modmgr.h"
 #include "util.h"
 #include "coreconfig.h"
+#ifdef EE_SMB
+#include "asm.h"
+#include "ee_tcp.h"
+#endif
 
 #include "../../include/sif_dma.h"
 #include "../../modules/network/tailscale/unpack/unpack.h"
 
-#define MAX_UNPACKED_IRX_BYTES (256u * 1024u)
-
 _Static_assert(sizeof(PackedIrxHeader) == SIF_DMA_ALIGNMENT, "The packed IRX header must keep its payload DMA-aligned");
+_Static_assert(sizeof(PackedIopImageHeader) == SIF_DMA_ALIGNMENT, "The packed IOP reset header must keep its payload DMA-aligned");
 
 static SifRpcClientData_t _lf_cd;
 static int _lf_init = 0;
+
+static int callLoadFile(int operation, int mode, void *buffer, int send_size, int receive_size)
+{
+#ifdef EE_SMB
+    if (mode == 0 && g_ee_core_config.useEeSmb && EeTcpIsManual()) {
+        // LOADFILE calls CDVDMAN on the IOP. Keep servicing its SMB mailbox
+        // while the loader waits for the IOP to finish the operation.
+        int result = SifCallRpc(&_lf_cd, operation, SIF_RPC_M_NOWAIT, buffer, send_size,
+                                buffer, receive_size, NULL, NULL);
+        if (result >= 0) {
+            while (SifCheckStatRpc(&_lf_cd))
+                EeTcpPump();
+            InvalidDCache(buffer, (u8 *)buffer + receive_size);
+        }
+        return result;
+    }
+#endif
+    return SifCallRpc(&_lf_cd, operation, mode, buffer, send_size, buffer, receive_size, NULL, NULL);
+}
 
 /*----------------------------------------------------------------------------------------*/
 /* Init LOADFILE RPC.                                                                     */
@@ -92,7 +114,7 @@ static void copy_to_iop(void *iopmem, const void *source, unsigned int size)
         ;
 }
 
-static int unpack_to_iop(void *iopmem, unsigned int allocation, const void *source, unsigned int size)
+int UnpackToIop(void *iopmem, unsigned int allocation, const void *source, unsigned int size)
 {
     SifRpcClientData_t client __attribute__((aligned(64))) = {0};
     PackedIrx args __attribute__((aligned(64)));
@@ -115,7 +137,7 @@ static int unpack_to_iop(void *iopmem, unsigned int allocation, const void *sour
     return result < 0 ? result : status;
 }
 
-int LoadMemModule(int mode, void *modptr, unsigned int modsize, int arg_len, const char *args)
+int LoadMemModule(int mode, void *modptr, unsigned int modsize, int arg_len, const char *args, int *mod_result)
 {
     if (LoadFileInit() < 0)
         return -SCE_EBINDMISS;
@@ -125,7 +147,7 @@ int LoadMemModule(int mode, void *modptr, unsigned int modsize, int arg_len, con
     const bool dma_aligned = (uintptr_t)modptr % SIF_DMA_ALIGNMENT == 0;
     const bool packed = has_payload && dma_aligned && header->magic == OPL_PACKED_IRX_MAGIC;
     const unsigned int allocation = packed ? header->unpacked_size : modsize;
-    if (packed && (allocation == 0 || allocation > MAX_UNPACKED_IRX_BYTES))
+    if (packed && (allocation == 0 || allocation > OPL_MAX_UNPACKED_BYTES))
         return -SCE_ELOADMISS;
 
     void *iopmem = SifAllocIopHeap(SIF_DMA_ROUND_UP(allocation));
@@ -135,7 +157,7 @@ int LoadMemModule(int mode, void *modptr, unsigned int modsize, int arg_len, con
     if (packed) {
         const void *payload = header + 1;
         const unsigned int payload_size = modsize - sizeof(*header);
-        if (unpack_to_iop(iopmem, allocation, payload, payload_size) != 0) {
+        if (UnpackToIop(iopmem, allocation, payload, payload_size) != 0) {
             SifFreeIopHeap(iopmem);
             return -SCE_ELOADMISS;
         }
@@ -144,7 +166,8 @@ int LoadMemModule(int mode, void *modptr, unsigned int modsize, int arg_len, con
         copy_to_iop(iopmem, modptr, modsize);
     }
 
-    struct _lf_module_buffer_load_arg arg;
+    // The EE may poll network DMA while LOADFILE writes the reply.
+    struct _lf_module_buffer_load_arg arg __attribute__((aligned(64)));
 
     memset(&arg, 0, sizeof arg);
 
@@ -155,11 +178,14 @@ int LoadMemModule(int mode, void *modptr, unsigned int modsize, int arg_len, con
     } else
         arg.q.arg_len = 0;
 
-    if (SifCallRpc(&_lf_cd, LF_F_MOD_BUF_LOAD, mode, &arg, sizeof(arg), &arg, 8, NULL, NULL) < 0)
+    if (callLoadFile(LF_F_MOD_BUF_LOAD, mode, &arg, sizeof(arg), 8) < 0)
         return -SCE_ECALLMISS;
 
-    if (!(mode & SIF_RPC_M_NOWAIT))
+    if (!(mode & SIF_RPC_M_NOWAIT)) {
         SifFreeIopHeap(iopmem);
+        if (mod_result != NULL)
+            *mod_result = arg.q.modres;
+    }
 
     return arg.p.result;
 }
@@ -182,7 +208,7 @@ int GetOPLModInfo(int id, void **pointer, unsigned int *size)
     return result;
 }
 
-int LoadOPLModule(int id, int mode, int arg_len, const char *args)
+int LoadOPLModuleResult(int id, int mode, int arg_len, const char *args, int *mod_result)
 {
     int result;
     void *pointer;
@@ -190,7 +216,7 @@ int LoadOPLModule(int id, int mode, int arg_len, const char *args)
 
     if ((result = GetOPLModInfo(id, &pointer, &size)) == 0) {
         if (size > 0) {
-            result = LoadMemModule(mode, pointer, size, arg_len, args);
+            result = LoadMemModule(mode, pointer, size, arg_len, args, mod_result);
             if (result < 1) { // El_isra: only check for MODLOAD errors for simplicity
                 if (EnableDebug) {
                     DBGCOL(0x00FFDC, MODMGR, "IRX loading error (from MODLOAD)");
@@ -214,12 +240,17 @@ int LoadOPLModule(int id, int mode, int arg_len, const char *args)
     return result;
 }
 
+int LoadOPLModule(int id, int mode, int arg_len, const char *args)
+{
+    return LoadOPLModuleResult(id, mode, arg_len, args, NULL);
+}
+
 /*----------------------------------------------------------------------------------------*/
 /* Load an ELF file from the specified path.                                              */
 /*----------------------------------------------------------------------------------------*/
 int LoadElf(const char *path, t_ExecData *data)
 {
-    struct _lf_elf_load_arg arg;
+    struct _lf_elf_load_arg arg __attribute__((aligned(64)));
 
     if (LoadFileInit() < 0)
         return -SCE_EBINDMISS;
@@ -231,7 +262,7 @@ int LoadElf(const char *path, t_ExecData *data)
     arg.path[LF_PATH_MAX - 1] = 0;
     arg.secname[LF_ARG_MAX - 1] = 0;
 
-    if (SifCallRpc(&_lf_cd, LF_F_ELF_LOAD, 0, &arg, sizeof arg, &arg, sizeof(t_ExecData), NULL, NULL) < 0)
+    if (callLoadFile(LF_F_ELF_LOAD, 0, &arg, sizeof(arg), sizeof(t_ExecData)) < 0)
         return -SCE_ECALLMISS;
 
     if (arg.epc != 0) {

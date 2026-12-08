@@ -16,6 +16,10 @@
 #include "padhook.h"
 #include "syshook.h"
 #include "coreconfig.h"
+#ifdef EE_SMB
+#include "ee_tcp.h"
+int ee_smb_worker_pending;
+#endif
 
 #include <syscallnr.h>
 #include <ee_regs.h>
@@ -44,6 +48,9 @@ void (*Old_GetOsdConfigParam)(ConfigParam *osdconfig);
 /*----------------------------------------------------------------------------------------*/
 u32 New_SifSetDma(SifDmaTransfer_t *sdd, s32 len)
 {
+#ifdef EE_SMB
+    ee_smb_worker_pending = 0;
+#endif
     // Hook padOpen function to install In Game Reset
     if (!(g_compat_mask & COMPAT_MODE_6) && padOpen_hooked == 0) {
         Install_IGR();
@@ -55,12 +62,71 @@ u32 New_SifSetDma(SifDmaTransfer_t *sdd, s32 len)
     disable_padOpen_hook = 1;
 
     // does IOP reset
-    New_Reset_Iop(reset_pkt->arg, reset_pkt->arglen);
+    if (!New_Reset_Iop(reset_pkt->arg, reset_pkt->arglen)) {
+        DPRINTF("Could not reconnect the game to SMB after IOP reset.\n");
+        sysExit(1);
+        return 0;
+    }
 
     disable_padOpen_hook = 0;
 
     return 1;
 }
+
+#ifdef EE_SMB
+static bool rpcNeedsDisc(const SifDmaTransfer_t *sdd, s32 len)
+{
+    const SifRpcCallPkt_t *rpc = sdd[len - 1].src;
+    const u32 server = (u32)(uintptr_t)rpc->sd;
+    // Read the server ID through the EE's uncached mapping of IOP RAM.
+    if (server != 0 && server % sizeof(u32) == 0 && server <= EE_TCP_IOP_RAM_BYTES - sizeof(u32)) {
+        const u32 iop_ram = 0xbc000000u;
+        int interrupts_enabled = DIntr();
+        ee_kmode_enter();
+        const u32 service = *(volatile const u32 *)(iop_ram + server);
+        ee_kmode_exit();
+        if (interrupts_enabled)
+            EIntr();
+
+        const u32 cdvd_ncmd = 0x80000595u;
+        const u32 cdvd_searchfile = 0x80000597u;
+        if (service == cdvd_ncmd || service == cdvd_searchfile)
+            return true;
+    }
+
+    if (len == 2 && sdd[0].src != NULL && sdd[0].size > 0) {
+        // File I/O and LOADFILE also access discs, by a path in the RPC payload.
+        const u8 *payload = sdd[0].src;
+        const u32 limit = sdd[0].size < 32 ? sdd[0].size : 32;
+        for (u32 i = 0; i + sizeof("cdrom") - 1 <= limit; i++) {
+            if (_memcmp(payload + i, "cdrom", sizeof("cdrom") - 1) == 0 ||
+                _memcmp(payload + i, "CDROM", sizeof("CDROM") - 1) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+u32 StartEeSmbOnRpc(SifDmaTransfer_t *sdd, s32 len)
+{
+    if (ee_smb_worker_pending && rpcNeedsDisc(sdd, len)) {
+        ee_smb_worker_pending = 0;
+        if (!EeTcpStartWorker()) {
+            sysExit(1);
+            return 0;
+        }
+    }
+
+    // Submit the original game RPC directly so it does not reenter this hook.
+    int interrupts_enabled = DIntr();
+    ee_kmode_enter();
+    u32 dma = Old_SifSetDma(sdd, len);
+    ee_kmode_exit();
+    if (interrupts_enabled)
+        EIntr();
+    return dma;
+}
+#endif
 
 // ------------------------------------------------------------------------
 void sysLoadElf(char *filename, int argc, char **argv)
@@ -76,7 +142,11 @@ void sysLoadElf(char *filename, int argc, char **argv)
     DPRINTF("t_loadElf: Resetting IOP...\n");
 
     set_reg_disabled = 0;
-    New_Reset_Iop(NULL, 0);
+    if (!New_Reset_Iop(NULL, 0)) {
+        DPRINTF("Could not mount the SMB share for the game loader.\n");
+        sysExit(1);
+        return;
+    }
     set_reg_disabled = 1;
 
     iop_reboot_count = 1;
@@ -110,17 +180,21 @@ void sysLoadElf(char *filename, int argc, char **argv)
         // applying needed patches
         apply_patches(filename);
 
-        FlushCache(0);
-        FlushCache(2);
-
         DPRINTF("t_loadElf: exiting services...\n");
         // exit services
+        FlushCache(0);
+        FlushCache(2);
         SifExitIopHeap();
         LoadFileExit();
         SifExitRpc();
 
         disable_padOpen_hook = 0;
 
+#ifdef EE_SMB
+        // ExecPS2 clears the scheduler and interrupt handlers. If the game
+        // keeps this IOP image, start the worker when it first accesses the disc.
+        ee_smb_worker_pending = config->useEeSmb;
+#endif
         DPRINTF("t_loadElf: executing...\n");
         CleanExecPS2((void *)elf.epc, (void *)elf.gp, argc, argv);
     }

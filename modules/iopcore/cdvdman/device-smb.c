@@ -8,6 +8,8 @@
 #include "internal.h"
 
 #include "device.h"
+#include "ee_smb_client.h"
+#include "../../network/smbinit/smbauth.h"
 
 extern struct cdvdman_settings_smb cdvdman_settings;
 
@@ -25,8 +27,9 @@ int (*plwip_send)(int s, void *dataptr, int size, unsigned int flags);          
 int (*plwip_socket)(int domain, int type, int protocol);                                                                                   // #13
 int (*plwip_setsockopt)(int s, int level, int optname, const void *optval, socklen_t optlen);                                              // #19
 u32 (*pinet_addr)(const char *cp);                                                                                                         // #24
+int (*plwip_socket_ready)(int s, int writing);
 
-static u32 ServerCapabilities;
+#define PS2IP_SOCKET_READY_EXPORT 42
 
 #define SMB_SECTOR_SIZE 2048
 #define SMB_READ_AHEAD_MAX_SECTORS 32
@@ -161,12 +164,32 @@ static void ps2ip_init(void)
     plwip_socket = info.exports[13];
     plwip_setsockopt = info.exports[19];
     pinet_addr = info.exports[24];
+    plwip_socket_ready = info.exports[PS2IP_SOCKET_READY_EXPORT];
 }
 
-void smb_NegotiateProt(OplSmbPwHashFunc_t hash_callback)
+int smb_ConfigureEeLan(u32 ring)
 {
+    modinfo_t info;
+    if (!getModInfo("ps2ip\0\0\0", &info) || info.version != OPL_EE_LAN_PS2IP_VERSION)
+        return -1;
+    int (*set_ring)(u32) = info.exports[EE_TCP_LAN_EXPORT];
+    return set_ring(ring);
+}
+
+int smb_NegotiateProt(void)
+{
+    int result = smbInitSemaphore();
+    if (result < 0)
+        return result;
+
+    char share[EE_SMB_PATH_BYTES];
+    sprintf(share, "\\\\%s\\%s", cdvdman_settings.smb_ip, cdvdman_settings.smb_share);
     ps2ip_init();
-    smb_NegotiateProtocol(cdvdman_settings.smb_ip, cdvdman_settings.smb_port, cdvdman_settings.smb_user, cdvdman_settings.smb_password, &ServerCapabilities, hash_callback);
+    if (smbEeEnabled())
+        return smbEeLogin(pinet_addr(cdvdman_settings.smb_ip), cdvdman_settings.smb_port,
+                          cdvdman_settings.smb_user, cdvdman_settings.smb_password, share);
+    return smbLogin(cdvdman_settings.smb_ip, cdvdman_settings.smb_port,
+                    cdvdman_settings.smb_user, cdvdman_settings.smb_password, share, SmbInitHashPassword);
 }
 
 void DeviceInit(void)
@@ -175,8 +198,11 @@ void DeviceInit(void)
 }
 
 void DeviceDeinit(void)
-{ // Close all files and disconnect before IOP reboots. Note that this seems to help prevent VMC corruption in some games.
-    DeviceUnmount();
+{
+    // The IOP runs this callback during reboot with interrupts disabled.
+    // EE sessions are read-only and the reset has already stopped their mailbox.
+    if (!smbEeEnabled())
+        DeviceUnmount();
 }
 
 int DeviceReady(void)
@@ -188,13 +214,6 @@ void DeviceFSInit(void)
 {
     int i = 0;
     char tmp_str[256];
-
-    // open a session
-    smb_SessionSetupAndX(ServerCapabilities);
-
-    // Then tree connect on the share resource
-    sprintf(tmp_str, "\\\\%s\\%s", cdvdman_settings.smb_ip, cdvdman_settings.smb_share);
-    smb_TreeConnectAndX(tmp_str);
 
     if (!(cdvdman_settings.common.flags & IOPCORE_SMB_FORMAT_USBLD)) {
         if (cdvdman_settings.smb_prefix[0]) {

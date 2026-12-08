@@ -139,13 +139,13 @@ static err_t SMapIFInit(NetIF *pNetIF)
               pNetIF->hwaddr[3], pNetIF->hwaddr[4], pNetIF->hwaddr[5]);
 
     // Enable sending and receiving of data.
-    SMAPStart();
+    const err_t result = SMAPStart() == 0 ? ERR_OK : ERR_IF;
 
 #if USE_GP_REGISTER
     SetGP(OldGP);
 #endif
 
-    return ERR_OK;
+    return result;
 }
 
 void SMapLowLevelInput(PBuf *pBuf)
@@ -163,7 +163,8 @@ static inline int SMapInit(IPAddr IP, IPAddr NM, IPAddr GW, int argc, char *argv
     if (smap_init(argc, argv) >= 0) {
         dbgprintf("SMapInit: SMap initialized\n");
 
-        netif_add(&NIF, &IP, &NM, &GW, NULL, &SMapIFInit, tcpip_input);
+        if (netif_add(&NIF, &IP, &NM, &GW, NULL, &SMapIFInit, tcpip_input) == NULL)
+            return 0;
         netif_set_default(&NIF);
         //        netif_set_up(&NIF);    // Not supported by SMSTCPIP.
         dbgprintf("SMapInit: NetIF added to ps2ip\n");

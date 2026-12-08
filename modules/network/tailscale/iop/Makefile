@@ -4,6 +4,7 @@ TLS_LIB = $(BEARSSL)/build-iop/libbearssl.a
 NACL = ../microlink/components/microlink/src
 REF = $(WIREGUARD)/crypto/refc
 CRYPTO = crypto.o blake2s.o chacha20.o chacha20poly1305.o poly1305-donna.o x25519.o
+PACKET_CRYPTO = chacha20.o chacha20poly1305.o poly1305-donna.o
 
 ifeq ($(TAILSCALE_LEGACY_IP),1)
 IOP_BIN = tailscale-ingame.irx
@@ -16,10 +17,21 @@ IOP_OBJS_DIR = obj.menu/
 endif
 
 IOP_OBJS = main.o tunnel.o disco.o derp.o derp_tcp.o nacl_box.o wireguard.o wireguard-filter.o $(CRYPTO) imports.o
+ifeq ($(TAILSCALE_LEGACY_IP),1)
+IOP_OBJS += ee_crypto_client.o ee_tcp_bridge.o
+endif
 IOP_LIBS += $(TLS_LIB) -lgcc
 WG_INCS = -Iwg_compat -I$(WIREGUARD) -I$(REF)
 
 $(IOP_OBJS_DIR)tunnel.o: tunnel.c tunnel.h disco.h derp.h ../peer.h
+	$(DIR_GUARD)
+	$(IOP_CC) $(WG_INCS) $(IOP_CFLAGS) -c $< -o $@
+
+$(IOP_OBJS_DIR)ee_tcp_bridge.o: ../../common/ee_tcp_bridge.c
+	$(DIR_GUARD)
+	$(IOP_C_COMPILE) -c $< -o $@
+
+$(IOP_OBJS_DIR)ee_crypto_client.o: ee_crypto_client.c
 	$(DIR_GUARD)
 	$(IOP_CC) $(WG_INCS) $(IOP_CFLAGS) -c $< -o $@
 
@@ -31,9 +43,14 @@ $(IOP_OBJS_DIR)crypto.o: $(WIREGUARD)/crypto.c
 	$(DIR_GUARD)
 	$(IOP_CC) $(WG_INCS) $(IOP_CFLAGS) -c $< -o $@
 
-$(addprefix $(IOP_OBJS_DIR),$(filter-out crypto.o,$(CRYPTO))): $(IOP_OBJS_DIR)%.o: $(REF)/%.c
+ifeq ($(TAILSCALE_LEGACY_IP),1)
+# Packet encryption runs alongside disc emulation on the IOP.
+$(addprefix $(IOP_OBJS_DIR),$(PACKET_CRYPTO)): packet_crypto_flags = -O3
+endif
+
+$(addprefix $(IOP_OBJS_DIR),$(filter-out crypto.o,$(CRYPTO))): $(IOP_OBJS_DIR)%.o: $(REF)/%.c Makefile
 	$(DIR_GUARD)
-	$(IOP_CC) $(WG_INCS) $(IOP_CFLAGS) -Wno-stringop-overread -c $< -o $@
+	$(IOP_CC) $(WG_INCS) $(IOP_CFLAGS) $(packet_crypto_flags) -Wno-stringop-overread -c $< -o $@
 
 $(IOP_OBJS_DIR)main.o: ../../../../include/sif_dma.h
 $(IOP_OBJS_DIR)main.o $(IOP_OBJS_DIR)derp_tcp.o: derp.h network.h tunnel.h ../peer.h

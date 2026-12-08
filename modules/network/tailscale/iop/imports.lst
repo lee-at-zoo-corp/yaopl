@@ -22,6 +22,9 @@ I_TerminateThread
 I_DelayThread
 I_GetSystemTime
 I_SysClock2USec
+#ifdef TAILSCALE_LEGACY_IP
+I_USec2SysClock
+#endif
 I_GetThreadId
 thbase_IMPORTS_end
 
@@ -39,11 +42,22 @@ I_sceSifRegisterRpc
 I_sceSifRpcLoop
 sifcmd_IMPORTS_end
 
+#ifdef TAILSCALE_LEGACY_IP
+sifman_IMPORTS_start
+I_sceSifSetDma
+I_sceSifDmaStat
+sifman_IMPORTS_end
+#endif
+
 ps2ip_IMPORTS_start
 I_netif_add
 I_netif_set_ipaddr
 I_netif_set_netmask
 I_tcpip_input
+#ifdef TAILSCALE_LEGACY_IP
+I_tcpip_input_batch
+I_ps2ip_set_receive_hook
+#endif
 I_pbuf_alloc
 I_pbuf_free
 I_lwip_socket

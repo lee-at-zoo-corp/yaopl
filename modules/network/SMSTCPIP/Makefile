@@ -13,11 +13,20 @@ IOP_OBJS_DIR = obj.tailscale/
 IOP_CFLAGS += -DTAILSCALE_LEGACY_IP
 else
 IOP_BIN = SMSTCPIP.irx
+IOP_OBJS_DIR = obj/
 endif
 IOP_OBJS = ps2ip.o inet.o ip.o ip_addr.o ip_frag.o etharp.o tcp_in.o tcp_out.o \
 	tcp.o tcpip.o mem.o api_lib.o api_msg.o sockets.o netif.o udp.o memp.o \
 	icmp.o pbuf.o timers.o exports.o imports.o
 IOP_LIBS =
+
+ifeq ($(EE_TCP_LAN),1)
+IOP_OBJS += ee_tcp_bridge.o
+IOP_CFLAGS += -DEE_TCP_LAN
+$(IOP_OBJS_DIR)ee_tcp_bridge.o: ../common/ee_tcp_bridge.c
+	$(DIR_GUARD)
+	$(IOP_C_COMPILE) -c $< -o $@
+endif
 
 IOP_INCS += -Iinclude -I../../iopcore/common
 IOP_CFLAGS += -DLWIP_NOASSERT

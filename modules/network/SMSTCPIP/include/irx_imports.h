@@ -16,6 +16,7 @@
 #include "irx.h"
 #include "intrman.h"
 #include "loadcore.h"
+#include "sifman.h"
 #include "smsutils.h"
 #include "stdio.h"
 #include "sysclib.h"

@@ -36,6 +36,15 @@ IGS ?= $(EXTRA_FEATURES)
 #Enables/disables pad emulator
 PADEMU ?= 1
 TAILSCALE ?= 1
+# Opt in to the in-game EE network stack and SMB client.
+TAILSCALE_EE_SMB ?= 0
+EE_SMB ?= $(TAILSCALE_EE_SMB)
+EE_TCP ?= $(EE_SMB)
+ifeq ($(EE_SMB),1)
+ifneq ($(EE_TCP),1)
+$(error EE_SMB requires EE_TCP=1)
+endif
+endif
 
 #A/B build for the console: MMCE games keep the game's own SIO2MAN instead of the SDK sio2man (see CONTRIBUTING.md)
 MMCE_NO_SDK_SIO2MAN ?= 0
@@ -249,10 +258,17 @@ TS_TLS_LIB = $(TS_DIR)/bearssl/build-iop/libbearssl.a
 TS_WG = $(TS_DIR)/microlink/components/microlink/components/wireguard_lwip/src
 TS_REF = $(TS_WG)/crypto/refc
 EE_CFLAGS += -DTAILSCALE
+ifeq ($(EE_SMB),1)
+IOP_OBJS += tailscale_smap.o
+endif
 EE_INCS += -I$(TS_WG) -I$(TS_REF) -I$(TS_DIR)/cjson -I$(TS_DIR)/qrcode/c -I$(TS_DIR)
 FRONTEND_OBJS += tailscale.o ts_button_capture.o ts_noise.o ts_control.o ts_login_qr.o ts_crypto.o \
                  ts_blake2s.o ts_x25519.o ts_chacha20.o ts_chacha20poly1305.o ts_poly1305-donna.o ts_cjson.o ts_qrcode.o
-IOP_OBJS += tailscale_menu.o tailscale_ingame.o tailscale_unpack.o tailscale_smstcpip.o tailscale_smbinit.o
+IOP_OBJS += tailscale_menu.o tailscale_ingame.o tailscale_unpack.o tailscale_smstcpip.o smb_ioprp.o
+endif
+
+ifeq ($(EE_SMB),1)
+EE_CFLAGS += -DEE_SMB
 endif
 
 EE_OBJS += $(FRONTEND_OBJS) $(GFX_OBJS) $(AUDIO_OBJS) $(MISC_OBJS) $(EECORE_OBJS) $(IOP_OBJS)
@@ -443,7 +459,7 @@ $(EE_VPKD).ZIP: $(EE_VPKD).ELF CREDITS LICENSE
 # change when an existing source file inside it is edited.
 ee_core/ee_core.elf: ee_core FORCE_BUILD_CHECK
 	echo "-EE core"
-	$(MAKE) $(IGS_FLAGS) $(PADEMU_FLAGS) $(EECORE_EXTRA_FLAGS) -C $<
+	$(MAKE) TAILSCALE=$(TAILSCALE) EE_TCP=$(EE_TCP) EE_SMB=$(EE_SMB) $(IGS_FLAGS) $(PADEMU_FLAGS) $(EECORE_EXTRA_FLAGS) -C $<
 
 $(EE_ASM_DIR)ee_core.c: ee_core/ee_core.elf | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ eecore_elf
@@ -703,7 +719,7 @@ $(EE_ASM_DIR)ps2ip.c: $(PS2SDK)/iop/irx/ps2ip-nm.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
 
 modules/network/SMSTCPIP/SMSTCPIP.irx: modules/network/SMSTCPIP FORCE_BUILD_CHECK
-	$(MAKE) $(SMSTCPIP_INGAME_CFLAGS) -C $< all
+	$(MAKE) $(SMSTCPIP_INGAME_CFLAGS) EE_TCP_LAN=$(EE_TCP) -C $< all
 
 $(EE_ASM_DIR)ingame_smstcpip.c: modules/network/SMSTCPIP/SMSTCPIP.irx | $(EE_ASM_DIR)
 	$(BIN2C) $< $@ $(*F)_irx
@@ -980,6 +996,8 @@ download_tailscale:
 	$(TS_DIR)/fetch_enrollment.sh
 	$(TS_DIR)/fetch_derp.sh
 
+ee_core/ee_core.elf: | download_tailscale
+
 $(EE_OBJS_DIR)tailscale.o $(EE_OBJS_DIR)gui.o: | download_tailscale
 
 $(EE_OBJS_DIR)ts_button_capture.o: $(TS_DIR)/button_capture.c | download_tailscale $(EE_OBJS_DIR)
@@ -1026,15 +1044,22 @@ $(EE_ASM_DIR)tailscale_unpack.c: $(TS_DIR)/unpack/unpack.irx | $(EE_ASM_DIR)
 
 # The TLS IRX and the legacy SMB modules share the EE core's low-memory IRX area.
 IRX_PACKER = $(TS_DIR)/pack_irx.py
+SMB_IOPRP_INPUTS = modules/iopcore/IOPRP.img modules/iopcore/cdvdman/smb_cdvdman.irx \
+                   modules/iopcore/cdvdfsv/cdvdfsv.irx $(PS2SDK)/iop/irx/eesync-nano.irx
+
+$(EE_ASM_DIR)smb_ioprp.c: $(SMB_IOPRP_INPUTS) $(TS_DIR)/pack_ioprp.py | $(EE_ASM_DIR)
+	python3 $(TS_DIR)/pack_ioprp.py $(SMB_IOPRP_INPUTS) $@.packed
+	$(BIN2C) $@.packed $@ smb_ioprp
+	rm -f $@.packed
 
 $(EE_ASM_DIR)tailscale_ingame.c: $(TS_DIR)/iop/tailscale-ingame.irx $(IRX_PACKER) | $(EE_ASM_DIR)
 modules/network/SMSTCPIP/tailscale-smstcpip.irx: modules/network/SMSTCPIP FORCE_BUILD_CHECK
-	$(MAKE) $(SMSTCPIP_INGAME_CFLAGS) -C $< TAILSCALE_LEGACY_IP=1
+	$(MAKE) $(SMSTCPIP_INGAME_CFLAGS) EE_TCP_LAN=0 -C $< TAILSCALE_LEGACY_IP=1
 
 $(EE_ASM_DIR)tailscale_smstcpip.c: modules/network/SMSTCPIP/tailscale-smstcpip.irx $(IRX_PACKER) | $(EE_ASM_DIR)
-$(EE_ASM_DIR)tailscale_smbinit.c: modules/network/smbinit/smbinit.irx $(IRX_PACKER) | $(EE_ASM_DIR)
+$(EE_ASM_DIR)tailscale_smap.c: modules/network/smap-ingame/smap.irx $(IRX_PACKER) | $(EE_ASM_DIR)
 
-$(addprefix $(EE_ASM_DIR),tailscale_ingame.c tailscale_smstcpip.c tailscale_smbinit.c):
+$(addprefix $(EE_ASM_DIR),tailscale_ingame.c tailscale_smstcpip.c tailscale_smap.c):
 	python3 $(IRX_PACKER) $< $@.packed
 	$(BIN2C) $@.packed $@ $(notdir $(basename $@))_irx
 	rm -f $@.packed

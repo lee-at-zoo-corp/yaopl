@@ -6,6 +6,7 @@
 #include <intrman.h>
 #include <loadcore.h>
 #include <modload.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <sysclib.h>
 #include <thbase.h>
@@ -50,12 +51,18 @@
 #define DEV9_SMAP_INTR_MASK     (SMAP_INTR_EMAC3 | SMAP_INTR_RXEND)
 // The Tx interrupt events are handled separately
 #define DEV9_SMAP_INTR_MASK2    (SMAP_INTR_EMAC3 | SMAP_INTR_RXEND)
+#define PHY_RESET_POLL_US      1000
+#define PHY_RESET_MAX_POLLS    10
+#define LINK_CHECK_INTERVAL_US 5000000
+#define PHY_LINK_POLL_US       200000
+#define PHY_LINK_MAX_POLLS     20
 
 struct SmapDriverData SmapDriverData;
 
 static unsigned int EnableAutoNegotiation = 1;
 static unsigned int EnablePinStrapConfig = 0;
 static unsigned int SmapConfiguration = 0x5E0;
+static int linkCheckThread = -1;
 
 static void _smap_write_phy(volatile u8 *emac3_regbase, unsigned int address, u16 value)
 {
@@ -109,6 +116,59 @@ static u16 _smap_read_phy(volatile u8 *emac3_regbase, unsigned int address)
     return result;
 }
 
+static int PhyHasLink(volatile u8 *emac3_regbase)
+{
+    // BMSR latches a link loss until it is read. Read again for current status.
+    if (_smap_read_phy(emac3_regbase, SMAP_DsPHYTER_BMSR) & SMAP_PHY_BMSR_LINK)
+        return 1;
+    return (_smap_read_phy(emac3_regbase, SMAP_DsPHYTER_BMSR) & SMAP_PHY_BMSR_LINK) != 0;
+}
+
+static void ApplyPhyLinkMode(struct SmapDriverData *driver)
+{
+    volatile u8 *emac3_regbase = driver->emac3_regbase;
+    const u16 control = _smap_read_phy(emac3_regbase, SMAP_DsPHYTER_BMCR);
+    bool fast = (control & SMAP_PHY_BMCR_100M) != 0;
+    bool fullDuplex = (control & SMAP_PHY_BMCR_DUPM) != 0;
+    bool pause = (SmapConfiguration & SMAP_PHY_ANAR_PAUSE) != 0;
+
+    if (control & SMAP_PHY_BMCR_ANEN) {
+        u16 local = _smap_read_phy(emac3_regbase, SMAP_DsPHYTER_ANAR);
+        u16 partner = _smap_read_phy(emac3_regbase, SMAP_DsPHYTER_ANLPAR);
+        u16 common = local & partner;
+        pause = (common & SMAP_PHY_ANAR_PAUSE) != 0;
+        if (common & (SMAP_PHY_ANAR_TX_FD | SMAP_PHY_ANAR_TX | SMAP_PHY_ANAR_10_FD | SMAP_PHY_ANAR_10)) {
+            fast = (common & (SMAP_PHY_ANAR_TX_FD | SMAP_PHY_ANAR_TX)) != 0;
+            fullDuplex = (common & (fast ? SMAP_PHY_ANAR_TX_FD : SMAP_PHY_ANAR_10_FD)) != 0;
+        } else if (_smap_read_phy(emac3_regbase, SMAP_DsPHYTER_PHYIDR1) == SMAP_PHY_IDR1_VAL &&
+                   (_smap_read_phy(emac3_regbase, SMAP_DsPHYTER_PHYIDR2) & SMAP_PHY_IDR2_MSK) == SMAP_PHY_IDR2_VAL) {
+            // Parallel detection can establish a link with a fixed-speed peer
+            // before there is a link-partner advertisement to read.
+            u16 status = _smap_read_phy(emac3_regbase, SMAP_DsPHYTER_PHYSTS);
+            if (status & SMAP_PHY_STS_LINK) {
+                fast = (status & SMAP_PHY_STS_10M) == 0;
+                fullDuplex = (status & SMAP_PHY_STS_FDX) != 0;
+            }
+        }
+    }
+
+    pause = fullDuplex && pause;
+    driver->LinkMode = fast ? (fullDuplex ? 8 : 4) : (fullDuplex ? 2 : 1);
+    if (pause)
+        driver->LinkMode |= 0x40;
+
+    u32 mode = SMAP_EMAC3_GET32(SMAP_R_EMAC3_MODE1);
+    mode &= ~(SMAP_E3_MEDIA_MSK | SMAP_E3_FDX_ENABLE | SMAP_E3_FLOWCTRL_ENABLE | SMAP_E3_ALLOW_PF);
+    mode |= fast ? SMAP_E3_MEDIA_100M : SMAP_E3_MEDIA_10M;
+    if (fullDuplex)
+        mode |= SMAP_E3_FDX_ENABLE;
+    if (pause)
+        mode |= SMAP_E3_FLOWCTRL_ENABLE | SMAP_E3_ALLOW_PF;
+    SMAP_EMAC3_SET32(SMAP_R_EMAC3_MODE1, mode);
+
+    DEBUG_PRINTF("smap: %s %s Duplex Mode %s Flow Control\n", fast ? "100BaseTX" : "10BaseT", fullDuplex ? "Full" : "Half", pause ? "with" : "without");
+}
+
 static inline void RestartAutoNegotiation(volatile u8 *emac3_regbase, unsigned short int bmsr)
 {
     // DEBUG_PRINTF("smap: restarting auto nego (BMCR=0x%x, BMSR=0x%x)\n", _smap_read_phy(emac3_regbase, SMAP_DsPHYTER_BMCR), bmsr);
@@ -117,25 +177,24 @@ static inline void RestartAutoNegotiation(volatile u8 *emac3_regbase, unsigned s
 
 static int InitPHY(struct SmapDriverData *SmapDrivPrivData)
 {
-    int i, result;
-    unsigned int LinkSpeed100M, LinkFDX, FlowControlEnabled, AutoNegoRetries;
-    u32 emac3_value;
+    int i;
+    unsigned int LinkSpeed100M, AutoNegoRetries;
     u16 RegDump[6], value, value2;
-    volatile u8 *emac3_regbase;
 
     LinkSpeed100M = 0;
     // DEBUG_PRINTF("smap: Resetting PHY\n");
 
     _smap_write_phy(SmapDrivPrivData->emac3_regbase, SMAP_DsPHYTER_BMCR, SMAP_PHY_BMCR_RST);
+    // The PHY clears its reset bit when it is ready to accept configuration.
     for (i = 0; _smap_read_phy(SmapDrivPrivData->emac3_regbase, SMAP_DsPHYTER_BMCR) & SMAP_PHY_BMCR_RST; i++) {
-        if (i <= 0) {
+        if (i >= PHY_RESET_MAX_POLLS) {
             DEBUG_PRINTF("smap: PHY reset error\n");
             return -1;
         }
         if (SmapDrivPrivData->NetDevStopFlag)
             return 0;
 
-        DelayThread(1000);
+        DelayThread(PHY_RESET_POLL_US);
     }
 
     if (!EnableAutoNegotiation) {
@@ -150,16 +209,12 @@ static int InitPHY(struct SmapDriverData *SmapDrivPrivData)
     WaitLink:
         DEBUG_PRINTF("smap: Waiting Valid Link for %dMbps\n", LinkSpeed100M ? 100 : 10);
 
-        i = 0;
-        while (1) {
-            DelayThread(200000);
+        for (i = 0; !PhyHasLink(SmapDrivPrivData->emac3_regbase); i++) {
+            if (i >= PHY_LINK_MAX_POLLS)
+                return -1;
+            DelayThread(PHY_LINK_POLL_US);
             if (SmapDrivPrivData->NetDevStopFlag)
                 return 0;
-            i++;
-            if (_smap_read_phy(SmapDrivPrivData->emac3_regbase, SMAP_DsPHYTER_BMSR) & SMAP_PHY_BMSR_LINK)
-                break;
-            if (i >= 5)
-                SmapDrivPrivData->LinkStatus = 0;
         }
 
         SmapDrivPrivData->LinkStatus = 1;
@@ -191,7 +246,6 @@ static int InitPHY(struct SmapDriverData *SmapDrivPrivData)
 
         DEBUG_PRINTF("smap: auto mode (BMCR=0x%x ANAR=0x%x)\n", _smap_read_phy(SmapDrivPrivData->emac3_regbase, SMAP_DsPHYTER_BMCR) & 0xFFFF, _smap_read_phy(SmapDrivPrivData->emac3_regbase, SMAP_DsPHYTER_ANAR) & 0xFFFF);
 
-    RepeatAutoNegoProcess:
         for (AutoNegoRetries = 0; AutoNegoRetries < 3; AutoNegoRetries++) {
             for (i = 0; i < 3; i++) {
                 DelayThread(1000000);
@@ -202,15 +256,15 @@ static int InitPHY(struct SmapDriverData *SmapDrivPrivData)
             value = _smap_read_phy(SmapDrivPrivData->emac3_regbase, SMAP_DsPHYTER_BMSR);
             if ((value & (SMAP_PHY_BMSR_ANCP | 0x10)) == SMAP_PHY_BMSR_ANCP) { /* 0x30: SMAP_PHY_BMSR_ANCP and Remote fault. */
                 /* This seems to be checking for the link-up status. */
-                for (i = 0; !(_smap_read_phy(SmapDrivPrivData->emac3_regbase, SMAP_DsPHYTER_BMSR) & SMAP_PHY_BMSR_LINK); i++) {
-                    DelayThread(200000);
+                for (i = 0; !PhyHasLink(SmapDrivPrivData->emac3_regbase); i++) {
+                    DelayThread(PHY_LINK_POLL_US);
                     if (SmapDrivPrivData->NetDevStopFlag)
                         return 0;
-                    if (i >= 20)
+                    if (i >= PHY_LINK_MAX_POLLS)
                         break;
                 }
 
-                if (i < 20) {
+                if (i < PHY_LINK_MAX_POLLS) {
                     /* Auto negotiaton completed successfully. */
                     SmapDrivPrivData->LinkStatus = 1;
                     break;
@@ -253,8 +307,8 @@ static int InitPHY(struct SmapDriverData *SmapDrivPrivData)
                         break;
                 }
 
-                if (i >= 0x1E)
-                    goto RepeatAutoNegoProcess;
+                if (i >= 30)
+                    return -1;
                 else
                     SmapDrivPrivData->LinkStatus = 1;
             } else
@@ -303,56 +357,21 @@ static int InitPHY(struct SmapDriverData *SmapDrivPrivData)
         }
     }
 
-    FlowControlEnabled = 0;
-    if (RegDump[SMAP_DsPHYTER_BMCR] & SMAP_PHY_BMCR_ANEN) {
-        value = RegDump[SMAP_DsPHYTER_ANAR] & RegDump[SMAP_DsPHYTER_ANLPAR];
-        LinkSpeed100M = 0 < (value & 0x180);
-        LinkFDX = 0 < (value & 0x140);
-        if (LinkFDX)
-            FlowControlEnabled = 0 < (value & 0x400);
-    } else {
-        LinkSpeed100M = RegDump[SMAP_DsPHYTER_BMCR] >> 13 & 1;
-        LinkFDX = RegDump[SMAP_DsPHYTER_BMCR] >> 8 & 1;
-        FlowControlEnabled = SmapConfiguration >> 10 & 1;
-    }
-
-    if (LinkSpeed100M)
-        result = LinkFDX ? 8 : 4;
-    else
-        result = LinkFDX ? 2 : 1;
-
-    SmapDrivPrivData->LinkMode = result;
-    if (FlowControlEnabled)
-        SmapDrivPrivData->LinkMode |= 0x40;
-
-    DEBUG_PRINTF("smap: %s %s Duplex Mode %s Flow Control\n", LinkSpeed100M ? "100BaseTX" : "10BaseT", LinkFDX ? "Full" : "Half", FlowControlEnabled ? "with" : "without");
-
-    emac3_regbase = SmapDrivPrivData->emac3_regbase;
-    emac3_value = SMAP_EMAC3_GET32(SMAP_R_EMAC3_MODE1) & 0x67FFFFFF;
-    if (LinkFDX)
-        emac3_value |= SMAP_E3_FDX_ENABLE;
-    if (FlowControlEnabled)
-        emac3_value |= SMAP_E3_FLOWCTRL_ENABLE | SMAP_E3_ALLOW_PF;
-    SMAP_EMAC3_SET32(SMAP_R_EMAC3_MODE1, emac3_value);
-
+    ApplyPhyLinkMode(SmapDrivPrivData);
     return 0;
 }
 
-// Checks the status of the Ethernet link
-static void CheckLinkStatus(struct SmapDriverData *SmapDrivPrivData)
+static void LinkCheckThread(void *arg)
 {
-    if (!(_smap_read_phy(SmapDrivPrivData->emac3_regbase, SMAP_DsPHYTER_BMSR) & SMAP_PHY_BMSR_LINK)) {
-        // Link lost
-        SmapDrivPrivData->LinkStatus = 0;
-        InitPHY(SmapDrivPrivData);
+    struct SmapDriverData *driver = arg;
+    for (;;) {
+        DelayThread(LINK_CHECK_INTERVAL_US);
+        if (driver->SmapIsInitialized && !PhyHasLink(driver->emac3_regbase)) {
+            driver->LinkStatus = 0;
+            // PHY negotiation sleeps, so it must run outside interrupt context.
+            InitPHY(driver);
+        }
     }
-}
-
-// This timer callback starts the Ethernet link check event.
-static unsigned int LinkCheckTimerCB(struct SmapDriverData *SmapDrivPrivData)
-{
-    CheckLinkStatus(SmapDrivPrivData);
-    return SmapDrivPrivData->LinkCheckTimer.lo;
 }
 
 static int Dev9IntrCb(int flag)
@@ -419,7 +438,7 @@ static void Dev9PostDmaCbHandler(int bcr, int dir)
 
 int SMAPStart(void)
 {
-    int result;
+    int result = 0;
     volatile u8 *emac3_regbase;
 
 #if USE_GP_REGISTER
@@ -433,27 +452,42 @@ int SMAPStart(void)
 
         SpdIntrEnable(DEV9_SMAP_INTR_MASK2);
 
-        // Initialize the PHY, only if there's no valid link status. It should have already been previously initialized successfully by the previous instance of SMAP.
-        result = (!(_smap_read_phy(emac3_regbase, SMAP_DsPHYTER_BMSR) & SMAP_PHY_BMSR_LINK)) ? InitPHY(&SmapDriverData) : 0;
+        if (PhyHasLink(emac3_regbase)) {
+            // The PHY can retain its link across an IOP reset. The MAC was reset.
+            ApplyPhyLinkMode(&SmapDriverData);
+            SmapDriverData.LinkStatus = 1;
+        } else {
+            result = InitPHY(&SmapDriverData);
+        }
         if (result == 0 && !SmapDriverData.NetDevStopFlag) {
             SMAP_EMAC3_SET32(SMAP_R_EMAC3_MODE0, SMAP_E3_TXMAC_ENABLE | SMAP_E3_RXMAC_ENABLE);
             DelayThread(10000);
             SmapDriverData.SmapIsInitialized = 1;
 
-            if (!SmapDriverData.EnableLinkCheckTimer) {
-                USec2SysClock(5000000, &SmapDriverData.LinkCheckTimer); // Since there isn't a thread that allows the link checking code to determine whether frames were received or not and to check the link status, just reduce the polling frequency.
-                SetAlarm(&SmapDriverData.LinkCheckTimer, (void *)&LinkCheckTimerCB, &SmapDriverData);
-                SmapDriverData.EnableLinkCheckTimer = 1;
+            if (linkCheckThread < 0) {
+                iop_thread_t thread = {.attr = TH_C, .thread = LinkCheckThread, .priority = 55, .stacksize = 0x800};
+                linkCheckThread = CreateThread(&thread);
+                if (linkCheckThread >= 0 && StartThread(linkCheckThread, &SmapDriverData) != 0) {
+                    DeleteThread(linkCheckThread);
+                    linkCheckThread = -1;
+                }
             }
-        } else
+        } else {
+            SpdIntrDisable(DEV9_SMAP_INTR_MASK2);
+            SpdRegisterIntrHandler(5, NULL);
+            SpdRegisterIntrHandler(6, NULL);
+            dev9RegisterPreDmaCb(1, NULL);
+            dev9RegisterPostDmaCb(1, NULL);
             SmapDriverData.NetDevStopFlag = 0;
+            result = -1;
+        }
     }
 
 #if USE_GP_REGISTER
     SetGP(OldGP);
 #endif
 
-    return 0;
+    return result;
 }
 
 void SMAPStop(void)

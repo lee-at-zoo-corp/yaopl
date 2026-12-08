@@ -460,7 +460,7 @@ void mmceLaunchGame(item_list_t *itemList, int id, config_set_t *configSet)
 
     deinit(NO_EXCEPTION, MMCE_MODE); // CAREFUL: deinit will call mmceCleanUp, so mmceGames/game will be freed
 
-    sysLaunchLoaderElf(filename, "MMCE_MODE", irx_size, irx, 0, NULL, EnablePS2Logo, compatmask);
+    sysLaunchLoaderElf(filename, "MMCE_MODE", irx_size, irx, 0, NULL, EnablePS2Logo, compatmask, NULL);
 }
 
 static config_set_t *mmceGetConfig(item_list_t *itemList, int id)

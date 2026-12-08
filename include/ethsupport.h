@@ -19,6 +19,9 @@ typedef struct
 void ethInit(item_list_t *itemList); // Full initialization (Start ETH + SMB and apply configuration). GUI must be already initialized, used by GUI to start SMB mode.
 void ethInvalidateSMB(void);
 bool ethInvalidateChangedSMBSettings(void);
+#ifdef TAILSCALE
+void ethCloseSMB(void);
+#endif
 void ethDeinitModules(void);         // Module-only deinitialization, without the GUI's knowledge (for specific reasons, otherwise unused).
 int ethLoadInitModules(void);        // Initializes Ethernet and applies configuration.
 int ethSMAPIsLoaded(void);           // 1 once the SMAP driver was loaded; it then owns the network adapter.

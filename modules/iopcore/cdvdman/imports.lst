@@ -49,6 +49,10 @@ I_strstr
 I_strncpy
 I_sprintf
 I_memcpy
+#ifdef SMB_DRIVER
+I_memset
+I_toupper
+#endif
 sysclib_IMPORTS_end
 
 thsemap_IMPORTS_start
@@ -65,6 +69,7 @@ I_CreateThread
 I_StartThread
 #ifdef SMB_DRIVER
 I_DeleteThread
+I_GetSystemTime
 #endif
 I_DelayThread
 I_SetAlarm

@@ -61,6 +61,7 @@ typedef struct ip_addr IPAddr;
 IRX_ID(MODNAME, 1, 5);
 
 extern struct irx_export_table _exp_ps2ip;
+extern sys_mbox_t g_TCPIPMBox;
 
 #if LWIP_HAVE_LOOPIF
 static NetIF LoopIF;
@@ -151,6 +152,16 @@ int ps2ip_setconfig(t_ip_info *pInfo)
 } /* end ps2ip_setconfig */
 #endif
 
+#ifdef TAILSCALE_LEGACY_IP
+static int (*receive_hook)(struct pbuf *, const struct netif *);
+
+// The caller installs this once, before enabling capture in the tunnel.
+void ps2ip_set_receive_hook(int (*hook)(struct pbuf *, const struct netif *))
+{
+    receive_hook = hook;
+}
+#endif
+
 #ifdef INTERRUPT_CTX_INPKT
 typedef struct InputMSG
 {
@@ -158,7 +169,14 @@ typedef struct InputMSG
     struct netif *pNetIF;
 } InputMSG;
 
+#if defined(INGAME_DRIVER) && defined(TAILSCALE_LEGACY_IP)
+#define MSG_QUEUE_SIZE 64
+#elif defined(EE_TCP_LAN)
+// Leave one slot empty so a full queue is distinguishable from an empty one.
+#define MSG_QUEUE_SIZE (PBUF_POOL_SIZE + 1)
+#else
 #define MSG_QUEUE_SIZE 16
+#endif
 
 static InputMSG aMSGs[MSG_QUEUE_SIZE];
 static u8_t u8FirstMSG = 0;
@@ -204,8 +222,6 @@ static void InputCB(void *pvArg)
 
 } /* end InputCB */
 
-extern sys_mbox_t g_TCPIPMBox;
-
 err_t ps2ip_input(struct pbuf *pInput, struct netif *pNetIF)
 {
     // When ps2smap receive data, it invokes this function. It'll be called directly by the interrupthandler, which means we are
@@ -215,16 +231,14 @@ err_t ps2ip_input(struct pbuf *pInput, struct netif *pNetIF)
     InputMSG *pIMSG;
     struct tcpip_msg *pMSG;
 
+#ifdef TAILSCALE_LEGACY_IP
+    if (receive_hook != NULL && receive_hook(pInput, pNetIF))
+        return ERR_OK;
+#endif
     if (IsMessageBoxFull(g_TCPIPMBox) || IsMSGQueueFull()) {
         pbuf_free(pInput);
         return ERR_OK;
     } /* end if */
-      // Allocate messagequeue entry.
-    pIMSG = &aMSGs[u8LastMSG];
-    u8LastMSG = GetNextMSGQueueIndex(u8LastMSG);
-    // Initialize the InputMSG.
-    pIMSG->pInput = pInput;
-    pIMSG->pNetIF = pNetIF;
     pMSG = (struct tcpip_msg *)memp_malloc(MEMP_TCPIP_MSG);
 
     if (!pMSG) {
@@ -232,6 +246,11 @@ err_t ps2ip_input(struct pbuf *pInput, struct netif *pNetIF)
         return ERR_MEM;
     } /* end if */
 
+    // Only reserve a queue slot when there is a message to post.
+    pIMSG = &aMSGs[u8LastMSG];
+    pIMSG->pInput = pInput;
+    pIMSG->pNetIF = pNetIF;
+    u8LastMSG = GetNextMSGQueueIndex(u8LastMSG);
     pMSG->type = TCPIP_MSG_CALLBACK;
     pMSG->msg.cb.f = InputCB;
     pMSG->msg.cb.ctx = pIMSG;
@@ -262,6 +281,22 @@ err_t ps2ip_input(struct pbuf *pInput, struct netif *pNetIF)
     }
 
     return ERR_OK;
+}
+#endif
+
+#ifdef EE_TCP_LAN
+int ps2ip_has_queued_input(void)
+{
+    int flags;
+    CpuSuspendIntr(&flags);
+    const struct tcpip_msg *next = IsMessageBoxEmpty(g_TCPIPMBox) ? NULL : g_TCPIPMBox->apvMSG[g_TCPIPMBox->u16First];
+    int pending = next != NULL && next->type == TCPIP_MSG_INPUT;
+#ifdef INTERRUPT_CTX_INPKT
+    if (next != NULL && next->type == TCPIP_MSG_CALLBACK)
+        pending = next->msg.cb.f == InputCB;
+#endif
+    CpuResumeIntr(flags);
+    return pending;
 }
 #endif
 

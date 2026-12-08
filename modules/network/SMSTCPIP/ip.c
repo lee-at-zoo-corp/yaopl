@@ -41,6 +41,10 @@
 
 #include "lwip/opt.h"
 
+#ifdef EE_TCP_LAN
+#include "lwip/tcpip.h"
+#endif
+
 
 #include "lwip/def.h"
 #include "lwip/mem.h"
@@ -304,6 +308,10 @@ err_t ip_input(struct pbuf *p, struct netif *inp)
 #if LWIP_TCP
             case IP_PROTO_TCP:
                 snmp_inc_ipindelivers();
+#ifdef EE_TCP_LAN
+                if (eeTcpLanReceive(p, inp))
+                    break;
+#endif
                 tcp_input(p, inp);
                 break;
 #endif /* LWIP_TCP */

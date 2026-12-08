@@ -6,3 +6,11 @@ ioman_IMPORTS_end
 sysclib_IMPORTS_start
 I_memcpy
 sysclib_IMPORTS_end
+
+sifman_IMPORTS_start
+I_sceSifSetDma
+sifman_IMPORTS_end
+
+thbase_IMPORTS_start
+I_DelayThread
+thbase_IMPORTS_end

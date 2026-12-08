@@ -1,18 +1,35 @@
 #include "irx_imports.h"
 
 #include "tunnel.h"
+#ifdef TAILSCALE_LEGACY_IP
+#include "../../common/ee_tcp.h"
+#include "../../common/ee_tcp_bridge.h"
+#endif
 #include "derp.h"
 #include "../../../../include/sif_dma.h"
 
 IRX_ID("tailscale", 1, 0);
+
+#define TUNNEL_IDLE_POLL_US 2000
+
+#ifdef TAILSCALE_LEGACY_IP
+// Yield to the network stack, then return quickly while data is arriving.
+#define TUNNEL_BUSY_POLL_US 100
+static struct pbuf *received_packets;
+static struct pbuf **receive_tail = &received_packets;
+#endif
 
 static struct netif interface;
 static bool interface_added;
 static bool route_enabled;
 static uint8_t outbound[TAILSCALE_MTU];
 static TailscalePeer pending_peer;
+#ifdef TAILSCALE_LEGACY_IP
+static EeTcpTransportAddress pending_ring;
+#endif
 static volatile int pending;
-static int result;
+static uint32_t result;
+static TailscaleHandoff handoff;
 static int done;
 #ifndef TAILSCALE_LEGACY_IP
 static int route_done;
@@ -150,18 +167,38 @@ void tunnel_receive_ip(const void *packet, size_t length)
 {
     if (!interface_added)
         return;
+#ifdef TAILSCALE_LEGACY_IP
+    if (eeTcpBridgeReceive(packet, length))
+        return;
+
+    // Each tunnel packet fits in one pool buffer, so its next pointer can queue packets.
+    struct pbuf *payload = pbuf_alloc(TUNNEL_PBUF_RAW, length, PBUF_POOL);
+#else
     struct pbuf *payload = pbuf_alloc(TUNNEL_PBUF_RAW, length, TUNNEL_PBUF_RAM);
+#endif
     if (payload == NULL)
         return;
     memcpy(payload->payload, packet, length);
 #ifdef TAILSCALE_LEGACY_IP
-    // The legacy stack consumes the pbuf even if its input mailbox is full.
-    tcpip_input(payload, &interface);
+    *receive_tail = payload;
+    receive_tail = &payload->next;
 #else
     if (tcpip_input(payload, &interface) != ERR_OK)
         pbuf_free(payload);
 #endif
 }
+
+#ifdef TAILSCALE_LEGACY_IP
+void tunnel_flush_ip(void)
+{
+    if (received_packets != NULL) {
+        struct pbuf *packets = received_packets;
+        received_packets = NULL;
+        receive_tail = &received_packets;
+        tcpip_input_batch(packets, &interface);
+    }
+}
+#endif
 
 static void worker(void *unused)
 {
@@ -180,6 +217,12 @@ static void worker(void *unused)
                 tunnel_stop();
                 if (!set_route(false))
                     result = -1;
+            } else if (command == TAILSCALE_RPC_HANDOFF) {
+                tunnel_handoff(&handoff);
+#ifdef TAILSCALE_LEGACY_IP
+            } else if (command == TAILSCALE_RPC_EE_TCP) {
+                result = eeTcpBridgeSetRing(pending_ring.ring);
+#endif
             } else if (command == TAILSCALE_RPC_USE_DERP && !tunnel_use_derp()) {
                 result = -1;
             }
@@ -187,23 +230,49 @@ static void worker(void *unused)
             memset(&pending_peer, 0, sizeof(pending_peer));
             SignalSema(done);
         }
+#ifdef TAILSCALE_LEGACY_IP
+        eeTcpBridgeDrain(tunnel_enqueue);
+#endif
         tunnel_poll();
-        DelayThread(2000);
+#ifdef TAILSCALE_LEGACY_IP
+        eeTcpBridgeFlush();
+        if (received_packets != NULL) {
+            tunnel_flush_ip();
+            DelayThread(TUNNEL_BUSY_POLL_US);
+            continue;
+        }
+        if (eeTcpBridgeActive()) {
+            DelayThread(TUNNEL_BUSY_POLL_US);
+            continue;
+        }
+#endif
+        DelayThread(TUNNEL_IDLE_POLL_US);
     }
 }
 
 static void *rpc_handler(int command, void *data, int size)
 {
-    int *reply = data;
+    uint32_t *reply = data;
     if (command == TAILSCALE_RPC_STATUS) {
         *reply = tunnel_status();
+#ifdef TAILSCALE_LEGACY_IP
+    } else if (command == TAILSCALE_RPC_EE_TCP && size == sizeof(pending_ring)) {
+        memcpy(&pending_ring, data, size);
+        pending = command;
+        WaitSema(done);
+        *reply = result;
+#endif
     } else if ((command == TAILSCALE_RPC_START && size == sizeof(pending_peer)) ||
-               ((command == TAILSCALE_RPC_STOP || command == TAILSCALE_RPC_USE_DERP) && size == 0)) {
+               ((command == TAILSCALE_RPC_STOP || command == TAILSCALE_RPC_USE_DERP ||
+                 command == TAILSCALE_RPC_HANDOFF) && size == 0)) {
         if (command == TAILSCALE_RPC_START)
             memcpy(&pending_peer, data, sizeof(pending_peer));
         pending = command;
         WaitSema(done);
-        *reply = result;
+        if (command == TAILSCALE_RPC_HANDOFF)
+            memcpy(data, &handoff, sizeof(handoff));
+        else
+            *reply = result;
     } else {
         *reply = -1;
     }
@@ -245,6 +314,9 @@ int _start(int argc, char **argv)
         if (server_thread >= 0) {
             if (StartThread(network_thread, NULL) == 0 && StartThread(server_thread, NULL) == 0) {
                 derp_tcp_init();
+#ifdef TAILSCALE_LEGACY_IP
+                ps2ip_set_receive_hook(tunnel_capture_frame);
+#endif
                 return MODULE_RESIDENT_END;
             }
             TerminateThread(network_thread);

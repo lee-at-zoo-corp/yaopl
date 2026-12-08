@@ -7,15 +7,20 @@
 
 #include "../peer.h"
 
-#define TAILSCALE_MTU 1280
-
 bool tunnel_start(const TailscalePeer *config);
 bool tunnel_use_derp(void);
 void tunnel_stop(void);
 void tunnel_poll(void);
 bool tunnel_ready(void);
 int tunnel_status(void);
+void tunnel_handoff(TailscaleHandoff *handoff);
 bool tunnel_enqueue(const void *packet, unsigned int length);
+#ifdef TAILSCALE_LEGACY_IP
+struct pbuf;
+struct netif;
+int tunnel_capture_frame(struct pbuf *buffer, const struct netif *netif);
+void tunnel_flush_ip(void);
+#endif
 
 // The platform adapter binds the UDP socket and injects decrypted IP packets.
 int tunnel_udp_open(void);

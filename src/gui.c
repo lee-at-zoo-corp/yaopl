@@ -876,6 +876,9 @@ static struct
 };
 
 static int netAddressDisplayType;
+#ifdef TAILSCALE
+static bool netAddressLeasePending;
+#endif
 
 static void readStaticAddressDraft(void)
 {
@@ -891,7 +894,12 @@ static bool showNetAddressFields(int addressType)
     netAddressDisplayType = addressType;
 
     u8 lease[NET_ADDRESS_FIELD_COUNT][4];
-    bool hasLease = addressType == NET_ADDRESS_DHCP &&
+    bool readLease = addressType == NET_ADDRESS_DHCP;
+#ifdef TAILSCALE
+    netAddressLeasePending = readLease && tailscaleDisconnecting();
+    readLease = readLease && !netAddressLeasePending;
+#endif
+    bool hasLease = readLease &&
                     ethGetDHCPLease(lease[NET_ADDRESS_IP], lease[NET_ADDRESS_MASK],
                                     lease[NET_ADDRESS_GATEWAY], lease[NET_ADDRESS_DNS]) == 0;
     for (size_t i = 0; i < NET_ADDRESS_FIELD_COUNT; i++) {
@@ -913,6 +921,10 @@ static void renewDhcp(void)
 
 static void guiRenewDhcp(void)
 {
+#ifdef TAILSCALE
+    if (tailscaleDisconnecting())
+        return;
+#endif
     // The explicit renewal applies DHCP immediately and leaves other dialog edits pending.
     ps2_ip_use_dhcp = NET_ADDRESS_DHCP;
     dhcp_renew_pending = 1;
@@ -947,6 +959,15 @@ static int netConfigUpdater(int modified)
 {
     int showAdvancedOptions, shareAddressType, addressType, i;
 
+#ifdef TAILSCALE
+    bool disconnecting = tailscaleDisconnecting();
+    const char *tailscaleLabel = tailscaleActive() ? "Disconnect tailscale" : "Use tailscale";
+    if (disconnecting)
+        tailscaleLabel = "Disconnecting tailscale...";
+    diaSetLabel(diaNetConfig, NETCFG_TAILSCALE, tailscaleLabel);
+    if (netAddressLeasePending && !disconnecting)
+        showNetAddressFields(NET_ADDRESS_DHCP);
+#endif
     if (modified) {
         int localEditable = 1;
 #ifdef TAILSCALE
@@ -988,11 +1009,10 @@ void guiShowNetConfig(void)
     bool tailscale_changed = false;
 #ifdef TAILSCALE
 reload_tailscale_settings:;
+    tailscale_changed |= tailscaleDisconnecting();
     uint8_t overlay[4] = {0};
     bool overlay_active = tailscaleAddress(overlay);
     const unsigned int overlay_mask[] = {255, 192, 0, 0};
-    diaSetLabel(diaNetConfig, NETCFG_TAILSCALE,
-                overlay_active ? "Disconnect tailscale" : "Use tailscale");
 #else
     const bool overlay_active = false;
     const uint8_t overlay[4] = {0};
@@ -1018,6 +1038,9 @@ reload_tailscale_settings:;
     strcpy(hostname, gPCShareHostname);
 
     netAddressDisplayType = -1;
+#ifdef TAILSCALE
+    netAddressLeasePending = false;
+#endif
     for (i = 0; i < NET_ADDRESS_FIELD_COUNT; i++)
         memcpy(netAddressFields[i].draft, netAddressFields[i].settings, sizeof(netAddressFields[i].draft));
 
@@ -1101,14 +1124,14 @@ reload_tailscale_settings:;
 
 #ifdef TAILSCALE
         if (result == NETCFG_TAILSCALE) {
-            bool changed;
+            if (tailscaleDisconnecting())
+                goto reload_tailscale_settings;
             if (overlay_active) {
-                tailscaleDisconnect();
-                changed = true;
-            } else {
-                changed = guiTailscaleConnect();
-            }
-            if (changed) {
+                if (tailscaleDisconnect())
+                    tailscale_changed = true;
+                else
+                    guiMsgBox("Could not disconnect from Tailscale.", 0, diaNetConfig);
+            } else if (guiTailscaleConnect()) {
                 tailscale_changed = true;
                 ethInvalidateSMB();
             }

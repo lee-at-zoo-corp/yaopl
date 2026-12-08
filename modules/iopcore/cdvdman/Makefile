@@ -22,7 +22,7 @@ endif
 ifeq ($(USE_SMB),1)
 IOP_BIN  = smb_cdvdman.irx
 IOP_OBJS_DIR = obj.smb/
-IOP_OBJS += device-smb.o smb.o
+IOP_OBJS += device-smb.o smb.o smb_protocol.o ee_smb_client.o smbauth.o des.o md4.o
 IOP_CFLAGS += -DSMB_DRIVER
 USE_DEV9 = 1
 IOP_INCS += -I../../network/common
@@ -86,6 +86,12 @@ IOP_OBJS_DIR ?= obj/
 $(addprefix $(IOP_OBJS_DIR),zso.o lz4.o): $(IOP_OBJS_DIR)%.o: ../../isofs/%.c
 	$(DIR_GUARD)
 	$(IOP_C_COMPILE) -c $< -o $@
+
+ifeq ($(USE_SMB),1)
+$(addprefix $(IOP_OBJS_DIR),smbauth.o des.o md4.o): $(IOP_OBJS_DIR)%.o: ../../network/smbinit/%.c
+	$(DIR_GUARD)
+	$(IOP_C_COMPILE) -c $< -o $@
+endif
 
 include $(PS2SDK)/Defs.make
 include ../../Rules.bin.make

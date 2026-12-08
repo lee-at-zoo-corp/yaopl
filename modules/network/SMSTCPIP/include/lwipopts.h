@@ -78,13 +78,18 @@ a lot of data that needs to be copied, this should be set high. */
 /* MEMP_NUM_SYS_TIMEOUT: the number of simulateously active
    timeouts. */
 // Only used by tcpip.c, which will be used for IP reassembly and ARP.
+#ifdef EE_TCP_LAN
+#define MEMP_NUM_SYS_TIMEOUT 3 // ARP, TCP, and the EE bridge poll.
+#else
 #define MEMP_NUM_SYS_TIMEOUT 1
+#endif
 
 /* MEMP_NUM_NETCONN: the number of struct netconns. */
 #if defined(TAILSCALE_LEGACY_IP)
 #define MEMP_NUM_NETCONN (MEMP_NUM_TCP_PCB + MEMP_NUM_UDP_PCB)
-// Each socket can hold a partially consumed receive buffer.
-#define MEMP_NUM_NETBUF MEMP_NUM_NETCONN
+// Each queued UDP datagram needs a netbuf. Keep room for the physical receive
+// pool as well as a partially consumed buffer on each socket.
+#define MEMP_NUM_NETBUF (MEMP_NUM_NETCONN + PBUF_POOL_SIZE)
 #elif defined(INGAME_DRIVER)
 #define MEMP_NUM_NETCONN 1
 #endif
@@ -96,10 +101,21 @@ a lot of data that needs to be copied, this should be set high. */
 #define MEMP_NUM_API_MSG 5
 #endif
 
+#ifdef EE_TCP_LAN
+// At the EE's 1240-byte MSS, a 32 KiB window can arrive as 27 LAN packets.
+// Leave room in both the receive pool and the TCP/IP mailbox for that burst.
+#define EE_LAN_RX_BUFFERS 32
+#endif
+
 /* MEMP_NUM_TCPIPMSG: the number of struct tcpip_msg, which is used
    for sequential API communication and incoming packets. Used in
    src/api/tcpip.c. */
-#ifdef INGAME_DRIVER
+#if defined(INGAME_DRIVER) && defined(TAILSCALE_LEGACY_IP)
+// Encrypted Ethernet packets and decrypted IP packets share the input mailbox.
+#define MEMP_NUM_TCPIP_MSG 48
+#elif defined(EE_TCP_LAN)
+#define MEMP_NUM_TCPIP_MSG EE_LAN_RX_BUFFERS
+#elif defined(INGAME_DRIVER)
 #define MEMP_NUM_TCPIP_MSG 15
 #else
 #define MEMP_NUM_TCPIP_MSG 40
@@ -107,7 +123,12 @@ a lot of data that needs to be copied, this should be set high. */
 
 /* ---------- Pbuf options ---------- */
 /* PBUF_POOL_SIZE: the number of buffers in the pbuf pool. */
-#ifdef INGAME_DRIVER
+#if defined(INGAME_DRIVER) && defined(TAILSCALE_LEGACY_IP)
+// Leave room for decrypted packets alongside a full window of incoming frames.
+#define PBUF_POOL_SIZE 48
+#elif defined(EE_TCP_LAN)
+#define PBUF_POOL_SIZE EE_LAN_RX_BUFFERS
+#elif defined(INGAME_DRIVER)
 #define PBUF_POOL_SIZE 8
 #else
 #define PBUF_POOL_SIZE 25
@@ -153,10 +174,10 @@ a lot of data that needs to be copied, this should be set high. */
 #endif
 
 /* TCP receive window. */
-#ifdef INGAME_DRIVER
-#define TCP_WND 10240
+#if defined(INGAME_DRIVER) && !defined(TAILSCALE_LEGACY_IP)
+#define TCP_WND (10 * 1024)
 #else
-#define TCP_WND 32768
+#define TCP_WND (32 * 1024)
 #endif
 
 /* TCP writable space (bytes).  This must be less than or equal

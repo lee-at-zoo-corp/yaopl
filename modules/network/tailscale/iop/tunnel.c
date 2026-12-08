@@ -2,6 +2,12 @@
 #include "tunnel.h"
 #include "derp.h"
 #include "disco.h"
+#ifdef TAILSCALE_LEGACY_IP
+#include "ee_crypto_client.h"
+#include "../../common/ee_tcp_bridge.h"
+#include "network.h"
+#include "../ee_crypto.h"
+#endif
 
 #include <intrman.h>
 #include <string.h>
@@ -12,13 +18,22 @@
 #include "crypto.h"
 #include "wireguard.h"
 
-#define QUEUE_SIZE            5
 #define TRANSPORT_HEADER_SIZE 16
 #define POLL_BURST            8
+#ifdef TAILSCALE_LEGACY_IP
+// A receive burst can generate one TCP acknowledgment per packet.
+#define QUEUE_SIZE            (POLL_BURST + 1)
+#else
+#define QUEUE_SIZE            5
+#endif
 #define DIRECT_TIMEOUT_MS    6000
 #define RELAY_RETRY_MS        2000
 #define DISCO_PROBE_MS        1000
 #define SMB_FLOW_COUNT        8
+
+#define MICROSECONDS_PER_SECOND     1000000u
+#define NANOSECONDS_PER_MICROSECOND 1000u
+#define NANOSECONDS_PER_SECOND      1000000000ull
 
 static TailscalePeer connection;
 static struct wireguard_device device;
@@ -54,6 +69,124 @@ static struct
     uint8_t data[TAILSCALE_MTU];
 } queue[QUEUE_SIZE];
 
+#ifdef TAILSCALE_LEGACY_IP
+_Static_assert(TRANSPORT_HEADER_SIZE == TAILSCALE_TRANSPORT_HEADER, "WireGuard transport header size");
+
+// Cover a full 32 KiB TCP window of WireGuard data, leaving buffers for the stack.
+#define RAW_FRAME_QUEUE_SIZE (POLL_BURST * 4)
+
+static struct
+{
+    uint64_t nonce;
+    uint32_t receiver;
+    size_t length;
+    bool direct;
+} pending_rx[TAILSCALE_CRYPTO_SLOTS];
+static unsigned int rx_head, rx_count, rx_submitted;
+static struct pbuf *raw_frames;
+static struct pbuf **raw_tail = &raw_frames;
+static unsigned int raw_count;
+static TailscaleEndpoint raw_endpoint;
+static uint32_t raw_receivers[3];
+static unsigned int raw_receiver_count;
+
+static uint16_t read_be16(const uint8_t *bytes)
+{
+    return ((uint16_t)bytes[0] << 8) | bytes[1];
+}
+
+int tunnel_capture_frame(struct pbuf *buffer, const struct netif *netif)
+{
+    // SMAP calls this from its receive interrupt. Leave control packets, IP
+    // options and fragments on the regular stack, including during rekeying.
+    if (raw_receiver_count == 0 || raw_count == RAW_FRAME_QUEUE_SIZE || buffer->next != NULL ||
+        buffer->len < TAILSCALE_FRAME_HEADER + TRANSPORT_HEADER_SIZE + WIREGUARD_AUTHTAG_LEN)
+        return 0;
+
+    const uint8_t *frame = buffer->payload;
+    const uint8_t *ip = frame + TAILSCALE_ETHERNET_HEADER;
+    const uint8_t *udp = ip + TAILSCALE_IPV4_HEADER;
+    const uint8_t *wg = udp + TAILSCALE_UDP_HEADER;
+    if (read_be16(frame + 12) != 0x0800 || ip[0] != 0x45 || ip[9] != IPPROTO_UDP ||
+        (read_be16(ip + 6) & 0xbfffu) != 0 || read_be16(udp) != raw_endpoint.port ||
+        read_be16(udp + 2) != TAILSCALE_UDP_PORT)
+        return 0;
+
+    unsigned int udp_length = read_be16(udp + 4);
+    unsigned int ip_length = read_be16(ip + 2);
+    if (udp_length < TAILSCALE_UDP_HEADER + TRANSPORT_HEADER_SIZE + WIREGUARD_AUTHTAG_LEN ||
+        udp_length > TAILSCALE_UDP_HEADER + TRANSPORT_HEADER_SIZE + TAILSCALE_MTU + WIREGUARD_AUTHTAG_LEN ||
+        ip_length != TAILSCALE_IPV4_HEADER + udp_length || ip_length > buffer->len - TAILSCALE_ETHERNET_HEADER ||
+        wg[0] != MESSAGE_TRANSPORT_DATA || wg[1] != 0 || wg[2] != 0 || wg[3] != 0 ||
+        memcmp(ip + 12, raw_endpoint.address, sizeof(raw_endpoint.address)) != 0 ||
+        memcmp(ip + 16, &netif->ip_addr.addr, sizeof(netif->ip_addr.addr)) != 0 ||
+        memcmp(frame, netif->hwaddr, sizeof(netif->hwaddr)) != 0)
+        return 0;
+
+    uint32_t receiver;
+    memcpy(&receiver, wg + offsetof(struct message_transport_data, receiver), sizeof(receiver));
+    for (unsigned int i = 0; i < raw_receiver_count; ++i) {
+        if (raw_receivers[i] == receiver) {
+            *raw_tail = buffer;
+            raw_tail = &buffer->next;
+            ++raw_count;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static struct pbuf *take_raw_frames(unsigned int limit, unsigned int *count)
+{
+    int irq;
+    CpuSuspendIntr(&irq);
+    struct pbuf *frames = raw_frames;
+    if (raw_count > limit) {
+        struct pbuf *last = frames;
+        for (unsigned int i = 1; i < limit; ++i)
+            last = last->next;
+        raw_frames = last->next;
+        last->next = NULL;
+        raw_count -= limit;
+        *count = limit;
+    } else {
+        *count = raw_count;
+        raw_frames = NULL;
+        raw_tail = &raw_frames;
+        raw_count = 0;
+    }
+    CpuResumeIntr(irq);
+    return frames;
+}
+
+static void configure_raw_input(bool enabled)
+{
+    int irq;
+    CpuSuspendIntr(&irq);
+    raw_receiver_count = 0;
+    if (enabled) {
+        const struct wireguard_keypair *keys[] = {
+            &peer->curr_keypair, &peer->prev_keypair, &peer->next_keypair,
+        };
+        raw_endpoint = direct;
+        for (unsigned int i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+            if (keys[i]->valid && keys[i]->receiving_valid)
+                raw_receivers[raw_receiver_count++] = keys[i]->local_index;
+        }
+    }
+    CpuResumeIntr(irq);
+}
+
+static void stop_raw_input(void)
+{
+    configure_raw_input(false);
+    unsigned int count;
+    struct pbuf *frames = take_raw_frames(RAW_FRAME_QUEUE_SIZE, &count);
+    if (frames != NULL)
+        pbuf_free(frames);
+}
+#endif
+
 uint32_t wireguard_sys_now(void)
 {
     iop_sys_clock_t clock;
@@ -79,22 +212,45 @@ void wireguard_random_bytes(void *bytes, size_t length)
     crypto_zero(block, sizeof(block));
 }
 
-void wireguard_tai64n_now(uint8_t *output)
+static uint64_t tunnel_time_nanoseconds(void)
 {
     iop_sys_clock_t clock;
     u32 seconds, usec;
     GetSystemTime(&clock);
     SysClock2USec(&clock, &seconds, &usec);
-    uint64_t elapsed_usec = (uint64_t)seconds * 1000000u + usec - origin_usec;
-    uint64_t nanos = (uint64_t)connection.unix_time * 1000000000ull + elapsed_usec * 1000u;
+    uint64_t elapsed_usec = (uint64_t)seconds * MICROSECONDS_PER_SECOND + usec - origin_usec;
+    return connection.unix_time * NANOSECONDS_PER_SECOND + elapsed_usec * NANOSECONDS_PER_MICROSECOND;
+}
+
+void wireguard_tai64n_now(uint8_t *output)
+{
+    uint64_t nanos = tunnel_time_nanoseconds();
     if (nanos <= last_timestamp)
         nanos = last_timestamp + 1;
     last_timestamp = nanos;
 
-    uint64_t tai = __builtin_bswap64(0x400000000000000aull + nanos / 1000000000ull);
-    uint32_t part = __builtin_bswap32(nanos % 1000000000ull);
+    uint64_t tai = __builtin_bswap64(0x400000000000000aull + nanos / NANOSECONDS_PER_SECOND);
+    uint32_t part = __builtin_bswap32(nanos % NANOSECONDS_PER_SECOND);
     memcpy(output, &tai, sizeof(tai));
     memcpy(output + sizeof(tai), &part, sizeof(part));
+}
+
+void tunnel_handoff(TailscaleHandoff *handoff)
+{
+    *handoff = (TailscaleHandoff){0};
+    if (peer == NULL)
+        return;
+
+    handoff->status = tunnel_status();
+    handoff->force_derp = connection.force_derp;
+    if (handoff->status == TAILSCALE_STATUS_DIRECT && direct_verified)
+        handoff->direct = direct;
+
+    uint64_t nanos = tunnel_time_nanoseconds();
+    if (nanos < last_timestamp)
+        nanos = last_timestamp;
+    // The next IOP starts at a whole second. Give it a strictly newer timestamp.
+    handoff->unix_time = nanos / NANOSECONDS_PER_SECOND + 1;
 }
 
 bool wireguard_is_under_load(void)
@@ -172,6 +328,10 @@ static void set_ready(void)
 
 bool tunnel_start(const TailscalePeer *config)
 {
+#ifdef TAILSCALE_LEGACY_IP
+    if (tailscaleEeCryptoConfigure(config->ee_crypto_request, config->ee_crypto_generation))
+        rx_head = 0;
+#endif
     tunnel_stop();
     if (!is_tailnet_ip(config->local) || !is_tailnet_ip(config->remote) ||
         config->smb_port == 0 || config->unix_time == 0)
@@ -182,7 +342,7 @@ bool tunnel_start(const TailscalePeer *config)
     u32 seconds, usec;
     GetSystemTime(&clock);
     SysClock2USec(&clock, &seconds, &usec);
-    origin_usec = (uint64_t)seconds * 1000000u + usec;
+    origin_usec = (uint64_t)seconds * MICROSECONDS_PER_SECOND + usec;
     last_timestamp = 0;
     wireguard_init();
     if (!wireguard_device_init(&device, connection.node_private)) {
@@ -227,6 +387,10 @@ bool tunnel_use_derp(void)
 
     // A direct WireGuard handshake worked but SMB could not open a TCP
     // connection. Close the UDP socket so discovery cannot switch back.
+#ifdef TAILSCALE_LEGACY_IP
+    stop_raw_input();
+#endif
+    connection.force_derp = 1;
     if (socket_id >= 0)
         tunnel_udp_close(socket_id);
     socket_id = -1;
@@ -237,6 +401,9 @@ bool tunnel_use_derp(void)
 
 void tunnel_stop(void)
 {
+#ifdef TAILSCALE_LEGACY_IP
+    stop_raw_input();
+#endif
     int irq;
     CpuSuspendIntr(&irq);
     status = 0;
@@ -289,32 +456,155 @@ bool tunnel_enqueue(const void *packet, unsigned int length)
     return queued;
 }
 
-static void receive_data(size_t size)
+static void confirm_direct_path(bool direct_packet)
 {
-    struct message_transport_data *message = (void *)datagram;
-    struct wireguard_keypair *keypair = get_peer_keypair_for_idx(peer, message->receiver);
+    if (direct_packet) {
+        relaying = false;
+        direct_timed_out = false;
+        direct_verified = true;
+    }
+}
+
+static struct wireguard_keypair *receiving_keypair(uint32_t receiver)
+{
+    struct wireguard_keypair *keypair = get_peer_keypair_for_idx(peer, receiver);
     if (keypair == NULL || !keypair->receiving_valid ||
         wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME))
-        return;
+        return NULL;
+    return keypair;
+}
 
-    uint64_t nonce;
-    memcpy(&nonce, message->counter, sizeof(nonce));
-    if (nonce >= REJECT_AFTER_MESSAGES ||
-        !wireguard_decrypt_packet(cleartext, message->enc_packet, size - TRANSPORT_HEADER_SIZE, nonce, keypair) ||
-        !wireguard_check_replay(keypair, nonce))
+static void receive_plaintext(struct wireguard_keypair *keypair, uint64_t nonce, const uint8_t *packet,
+                              size_t length, bool direct_packet, int ee_slot)
+{
+    if (!wireguard_check_replay(keypair, nonce))
         return;
 
     keypair->last_rx = wireguard_sys_now();
     keypair_update(peer, keypair);
+    confirm_direct_path(direct_packet);
     set_ready();
 
-    size_t plaintext_size = size - TRANSPORT_HEADER_SIZE - WIREGUARD_AUTHTAG_LEN;
-    if (plaintext_size < 20)
+    if (length < 20)
         return;
-    size_t ip_size = (cleartext[2] << 8) | cleartext[3];
-    if (ip_size <= plaintext_size && matches_smb(cleartext, ip_size, true))
-        tunnel_receive_ip(cleartext, ip_size);
+    size_t ip_size = (packet[2] << 8) | packet[3];
+    if (ip_size > length || !matches_smb(packet, ip_size, true))
+        return;
+
+#ifdef TAILSCALE_LEGACY_IP
+    if (ee_slot >= 0 && eeTcpBridgeActive()) {
+        eeTcpBridgeReceiveSlot(ee_slot, ip_size);
+        return;
+    }
+#endif
+    tunnel_receive_ip(packet, ip_size);
 }
+
+#ifdef TAILSCALE_LEGACY_IP
+static void submit_received(void)
+{
+    unsigned int count = rx_count - rx_submitted;
+    if (count != 0) {
+        tailscaleEeCryptoSubmit((rx_head + rx_submitted) % TAILSCALE_CRYPTO_SLOTS, count);
+        rx_submitted += count;
+    }
+}
+
+static void collect_received(void)
+{
+    unsigned int slot = rx_head;
+    const uint8_t *packet = tailscaleEeCryptoCollect(slot, cleartext);
+    // Processing an earlier packet can promote the keypair to a different slot.
+    struct wireguard_keypair *keypair = receiving_keypair(pending_rx[slot].receiver);
+    if (packet != NULL && keypair != NULL)
+        receive_plaintext(keypair, pending_rx[slot].nonce, packet, pending_rx[slot].length, pending_rx[slot].direct,
+                          packet == cleartext ? -1 : (int)slot);
+    rx_head = (rx_head + 1) % TAILSCALE_CRYPTO_SLOTS;
+    --rx_count;
+    --rx_submitted;
+}
+#endif
+
+static void flush_received(void)
+{
+#ifdef TAILSCALE_LEGACY_IP
+    submit_received();
+    for (unsigned int delivered = 0; rx_count != 0; ++delivered) {
+        collect_received();
+        // Let TCP accept the first batch while the EE is decrypting the second.
+        if (delivered + 1 == TAILSCALE_CRYPTO_BATCH && rx_count != 0)
+            tunnel_flush_ip();
+    }
+    eeTcpBridgeFlush();
+#endif
+}
+
+static void receive_data(const uint8_t *buffer, size_t prefix, size_t size, bool direct_packet)
+{
+    const uint8_t *message = buffer + prefix;
+    uint32_t receiver;
+    uint64_t nonce;
+    memcpy(&receiver, message + offsetof(struct message_transport_data, receiver), sizeof(receiver));
+    memcpy(&nonce, message + offsetof(struct message_transport_data, counter), sizeof(nonce));
+    if (nonce >= REJECT_AFTER_MESSAGES)
+        return;
+
+#ifdef TAILSCALE_LEGACY_IP
+    if (rx_count >= (prefix == 0 ? TAILSCALE_CRYPTO_BATCH : TAILSCALE_CRYPTO_SLOTS))
+        collect_received();
+#endif
+    struct wireguard_keypair *keypair = receiving_keypair(receiver);
+    if (keypair == NULL)
+        return;
+    const size_t length = size - TRANSPORT_HEADER_SIZE;
+    const size_t plaintext_length = length - WIREGUARD_AUTHTAG_LEN;
+    const uint8_t *ciphertext = message + TRANSPORT_HEADER_SIZE;
+#ifdef TAILSCALE_LEGACY_IP
+    unsigned int slot = (rx_head + rx_count) % TAILSCALE_CRYPTO_SLOTS;
+    const uint8_t *input = prefix == 0 ? ciphertext : buffer;
+    const size_t offset = ciphertext - input;
+    if (!eeTcpBridgeSlotHeld(slot) &&
+        tailscaleEeCryptoStage(slot, input, offset, length, nonce, keypair->receiving_key, eeTcpBridgeActive())) {
+        pending_rx[slot].receiver = receiver;
+        pending_rx[slot].nonce = nonce;
+        pending_rx[slot].length = plaintext_length;
+        pending_rx[slot].direct = direct_packet;
+        ++rx_count;
+        if (prefix == 0 || rx_count - rx_submitted >= TAILSCALE_CRYPTO_BATCH)
+            submit_received();
+        return;
+    }
+    if (rx_count != 0) {
+        // Keep small packets and fallback traffic in receive order.
+        flush_received();
+        keypair = receiving_keypair(receiver);
+        if (keypair == NULL)
+            return;
+    }
+#endif
+    if (wireguard_decrypt_packet(cleartext, ciphertext, length, nonce, keypair))
+        receive_plaintext(keypair, nonce, cleartext, plaintext_length, direct_packet, -1);
+}
+
+#ifdef TAILSCALE_LEGACY_IP
+static unsigned int receive_raw_frames(void)
+{
+    unsigned int count;
+    struct pbuf *frame = take_raw_frames(POLL_BURST, &count);
+    while (frame != NULL) {
+        struct pbuf *next = frame->next;
+        const uint8_t *data = frame->payload;
+        const uint8_t *udp = data + TAILSCALE_UDP_OFFSET;
+        size_t length = read_be16(udp + 4) - TAILSCALE_UDP_HEADER;
+        receive_data(data, TAILSCALE_FRAME_HEADER, length, true);
+        frame->next = NULL;
+        pbuf_free(frame);
+        frame = next;
+    }
+    flush_received();
+    return count;
+}
+#endif
 
 static bool send_data(const uint8_t *data, size_t length)
 {
@@ -339,9 +629,27 @@ static bool send_data(const uint8_t *data, size_t length)
     return true;
 }
 
-static void receive_datagram(size_t size)
+static void send_queued_data(void)
 {
-    switch (wireguard_get_message_type(datagram, size)) {
+    for (unsigned int i = 0; i < POLL_BURST; i++) {
+        int irq;
+        CpuSuspendIntr(&irq);
+        bool available = tunnel_ready() && tx_read != tx_write;
+        CpuResumeIntr(irq);
+        if (!available || !send_data(queue[tx_read].data, queue[tx_read].length))
+            break;
+        CpuSuspendIntr(&irq);
+        tx_read = (tx_read + 1) % QUEUE_SIZE;
+        CpuResumeIntr(irq);
+    }
+}
+
+static void receive_datagram(size_t size, bool direct_packet)
+{
+    uint8_t type = wireguard_get_message_type(datagram, size);
+    if (type != MESSAGE_TRANSPORT_DATA)
+        flush_received();
+    switch (type) {
         case MESSAGE_HANDSHAKE_INITIATION: {
             struct message_handshake_initiation *message = (void *)datagram;
             if (wireguard_check_mac1(&device, datagram, offsetof(struct message_handshake_initiation, mac1), message->mac1) &&
@@ -349,6 +657,7 @@ static void receive_datagram(size_t size)
                 struct message_handshake_response response;
                 if (wireguard_create_handshake_response(&device, peer, &response)) {
                     wireguard_start_session(peer, false);
+                    confirm_direct_path(direct_packet);
                     transport_write(&response, sizeof(response));
                 }
             }
@@ -359,6 +668,7 @@ static void receive_datagram(size_t size)
             if (wireguard_check_mac1(&device, datagram, offsetof(struct message_handshake_response, mac1), message->mac1) &&
                 wireguard_process_handshake_response(&device, peer, message)) {
                 wireguard_start_session(peer, true);
+                confirm_direct_path(direct_packet);
                 send_data(NULL, 0);
                 set_ready();
             }
@@ -368,7 +678,7 @@ static void receive_datagram(size_t size)
             wireguard_process_cookie_message(&device, peer, (void *)datagram);
             break;
         case MESSAGE_TRANSPORT_DATA:
-            receive_data(size);
+            receive_data(datagram, 0, size, direct_packet);
             break;
     }
 }
@@ -436,6 +746,7 @@ static bool receive_discovery(size_t length, const TailscaleEndpoint *source)
     const uint8_t *message = disco_open(datagram, &length);
     if (message == NULL)
         return false;
+    flush_received();
 
     const uint8_t *body = message + DISCO_HEADER_SIZE;
     size_t body_length = length - DISCO_HEADER_SIZE;
@@ -494,14 +805,27 @@ void tunnel_poll(void)
     }
 
     if (socket_id >= 0) {
-        for (unsigned int i = 0; i < POLL_BURST; i++) {
+        unsigned int received = 0;
+#ifdef TAILSCALE_LEGACY_IP
+        // Send TCP acknowledgments from the last burst before waiting on new data.
+        if (raw_receiver_count != 0)
+            send_queued_data();
+        received = receive_raw_frames();
+#endif
+        for (; received < POLL_BURST; ++received) {
             TailscaleEndpoint source;
             int size = tunnel_udp_read(socket_id, datagram, sizeof(datagram), &source);
             if (size <= 0)
                 break;
-            if (!receive_discovery(size, &source) && !relaying && direct_verified && same_endpoint(&source, &direct))
-                receive_datagram(size);
+            if (receive_discovery(size, &source))
+                continue;
+
+            // A direct WireGuard reply can arrive while the relay is still connecting.
+            bool accept_direct = relaying ? direct_timed_out && !tunnel_ready() : direct_verified;
+            if (accept_direct && same_endpoint(&source, &direct))
+                receive_datagram(size, true);
         }
+        flush_received();
         probe_direct();
     }
 
@@ -523,8 +847,9 @@ void tunnel_poll(void)
             if (size <= 0)
                 break;
             if (!receive_discovery(size, NULL))
-                receive_datagram(size);
+                receive_datagram(size, false);
         }
+        flush_received();
     }
 
     if (peer->curr_keypair.valid && wireguard_expired(peer->curr_keypair.keypair_millis, REJECT_AFTER_TIME))
@@ -538,18 +863,11 @@ void tunnel_poll(void)
             transport_write(&initiation, sizeof(initiation));
     }
 
-    for (unsigned int i = 0; i < POLL_BURST; i++) {
-        int irq;
-        CpuSuspendIntr(&irq);
-        bool available = tunnel_ready() && tx_read != tx_write;
-        CpuResumeIntr(irq);
-        if (!available || !send_data(queue[tx_read].data, queue[tx_read].length))
-            break;
-        CpuSuspendIntr(&irq);
-        tx_read = (tx_read + 1) % QUEUE_SIZE;
-        CpuResumeIntr(irq);
-    }
+    send_queued_data();
     if (tunnel_ready() && wireguard_expired(last_send, KEEPALIVE_TIMEOUT))
         send_data(NULL, 0);
     advertise_endpoint();
+#ifdef TAILSCALE_LEGACY_IP
+    configure_raw_input(socket_id >= 0 && status == TAILSCALE_STATUS_DIRECT && tailscaleEeCryptoAvailable());
+#endif
 }

@@ -18,6 +18,12 @@
 
 #define PADOPEN_HOOK  0
 
+/* See SIF_CMD_RPC_CALL in PS2SDK and t_SifDmaTransfer in sifdma.h. */
+#define SIF_RPC_CALL_ID        0x8000000a
+#define SIF_RPC_CALL_BYTES     56 /* SifRpcCallPkt_t through its server pointer */
+#define SIF_DMA_DESC_SHIFT     4
+#define SIF_DMA_COMMAND_FLAGS  0x44 /* SIF_DMA_ERT | SIF_DMA_INT_O */
+
 .set push
 .set noreorder
 .set noat
@@ -106,7 +112,7 @@ Hook_SifSetDma:
 
     /* check ((SifDmaTransfer_t *)$a0)->attr == 0x44 */
     lw      $v1, 0x000c($a0)
-    addiu   $v0, $zero, 0x44
+    addiu   $v0, $zero, SIF_DMA_COMMAND_FLAGS
     bne     $v0, $v1, 2f
 
     /* check ((SifDmaTransfer_t *)$a0)->size == 0x68 */
@@ -135,12 +141,56 @@ Hook_SifSetDma:
     jr      $ra
     sw      $v1, 0x0008($sp)
 2:
+#ifdef EE_SMB
+    lw      $v0, ee_smb_worker_pending
+    beq     $v0, $zero, 3f
+    addiu   $v1, $a1, -1
+    /* The last DMA descriptor contains the command after any RPC payload. */
+    sltiu   $v0, $v1, 2
+    beq     $v0, $zero, 3f
+    sll     $v1, $v1, SIF_DMA_DESC_SHIFT
+    addu    $v1, $v1, $a0
+    lw      $v0, 0x000c($v1)
+    addiu   $a2, $zero, SIF_DMA_COMMAND_FLAGS
+    bne     $v0, $a2, 3f
+    lw      $v0, 0x0008($v1)
+    slti    $v0, $v0, SIF_RPC_CALL_BYTES
+    bne     $v0, $zero, 3f
+    lw      $v1, 0x0000($v1)
+    beq     $v1, $zero, 3f
+    nop
+    lw      $v0, 0x0008($v1)
+    li      $a2, SIF_RPC_CALL_ID
+    bne     $v0, $a2, 3f
+    nop
+    /* Run in the caller's context so thread syscalls can schedule normally. */
+    la      $v1, _StartEeSmbOnRpc
+    jr      $ra
+    sw      $v1, 0x0008($sp)
+3:
+#endif
     /* call & return with original SifSetDma */
     lw      $v0, Old_SifSetDma
     jr      $v0
     nop
 
 .end    Hook_SifSetDma
+
+#ifdef EE_SMB
+.ent _StartEeSmbOnRpc
+_StartEeSmbOnRpc:
+    addiu   $sp, $sp, -32
+    sw      $gp, 20($sp)
+    sw      $ra, 24($sp)
+    la      $gp, _gp
+    jal     StartEeSmbOnRpc
+    nop
+    lw      $gp, 20($sp)
+    lw      $ra, 24($sp)
+    jr      $ra
+    addiu   $sp, $sp, 32
+.end _StartEeSmbOnRpc
+#endif
 
 /*
  * _Apply_Mode3: unhook SifSetDma/SifSetReg
@@ -248,8 +298,8 @@ Hook_ExecPS2:
     /* not needed to preserve sX/ra registers values as ExecPS2 won't return */
 
     /* check entry point is >= 0x00100000 */
-    lui     $v0, 0x0010
-    sltu    $v0, $a0, $v0
+    lui     $v1, 0x0010
+    sltu    $v0, $a0, $v1
     bne     $v0, $zero, 1f
     daddu   $s0, $a0, $zero        # entrypoint
 
@@ -373,6 +423,24 @@ CleanExecPS2:
     por     $ra, $zero, $zero
 
 .end CleanExecPS2
+
+#ifdef EE_SMB
+/* Run the loader's network polling on the same stack used by the game worker. */
+.globl EeTcpPump
+.ent EeTcpPump
+EeTcpPump:
+    daddu   $t0, $sp, $zero
+    lw      $sp, ee_tcp_stack_top
+    addiu   $sp, $sp, -32
+    sw      $t0, 16($sp)
+    sw      $ra, 20($sp)
+    jal     EeTcpService
+    nop
+    lw      $ra, 20($sp)
+    jr      $ra
+    lw      $sp, 16($sp)
+.end EeTcpPump
+#endif
 
 .ent InitRegsExecPS2
 InitRegsExecPS2:

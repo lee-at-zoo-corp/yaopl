@@ -69,6 +69,12 @@ void netif_set_gw(struct netif *netif, struct ip_addr *gw);
 
 err_t tcpip_input(struct pbuf *p, struct netif *inp);
 #define I_tcpip_input DECLARE_IMPORT(25, tcpip_input)
+#ifdef TAILSCALE_LEGACY_IP
+err_t tcpip_input_batch(struct pbuf *packets, struct netif *netif);
+#define I_tcpip_input_batch DECLARE_IMPORT(43, tcpip_input_batch)
+void ps2ip_set_receive_hook(int (*hook)(struct pbuf *, const struct netif *));
+#define I_ps2ip_set_receive_hook DECLARE_IMPORT(44, ps2ip_set_receive_hook)
+#endif
 
 
 /* From include/netif/etharp.h:  */

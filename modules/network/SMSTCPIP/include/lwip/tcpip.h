@@ -52,7 +52,14 @@ extern sys_sem_t lock_tcpip_core;
 
 void tcpip_init(void (*tcpip_init_done)(void *), void *arg);
 void tcpip_apimsg(struct api_msg *apimsg);
+#ifdef EE_TCP_LAN
+int eeTcpLanSetRing(u32_t address);
+int eeTcpLanReceive(struct pbuf *packet, struct netif *interface);
+#endif
 err_t tcpip_input(struct pbuf *p, struct netif *inp);
+#ifdef TAILSCALE_LEGACY_IP
+err_t tcpip_input_batch(struct pbuf *packets, struct netif *netif);
+#endif
 err_t tcpip_callback(void (*f)(void));
 
 void tcpip_tcp_timer_needed(void);
@@ -63,6 +70,9 @@ enum tcpip_msg_type {
 #endif
 #if !LWIP_TCPIP_CORE_LOCKING_INPUT
     TCPIP_MSG_INPUT,
+#ifdef TAILSCALE_LEGACY_IP
+    TCPIP_MSG_INPUT_BATCH,
+#endif
 #endif
     TCPIP_MSG_CALLBACK
 };

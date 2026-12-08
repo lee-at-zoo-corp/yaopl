@@ -18,10 +18,8 @@ struct SmapDriverData
     int TxHandlerThreadID;
     unsigned char SmapIsInitialized;
     unsigned char NetDevStopFlag;
-    unsigned char EnableLinkCheckTimer;
     unsigned char LinkStatus;
     unsigned char LinkMode;
-    iop_sys_clock_t LinkCheckTimer;
 };
 
 /* Function prototypes */

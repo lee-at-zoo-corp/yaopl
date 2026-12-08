@@ -16,16 +16,31 @@ ENTRY(_start);
 MEMORY {
 	ram84	: ORIGIN = 0x00084000, LENGTH = 79360 /* 0x00084000 - 0x00097600: free */
 	stack	: ORIGIN = 0x00097600, LENGTH = 512   /* 0x00097600 - 0x00097800: free */
-	modules	: ORIGIN = 0x00097800, LENGTH = 226K  /* 0x00097800 - 0x000D0000: free */
-	ramD0	: ORIGIN = 0x000D0000, LENGTH = 192K  /* 0x000D0000 - 0x00100000: usually free, but some games use it. */
+	/* Match OPL_MOD_STORAGE. The EE SMB loader needs a larger reset stack. */
+	modules	: ORIGIN = DEFINED(__ee_smb_boot) ? 0x00098000 : 0x00097800,
+	          LENGTH = DEFINED(__ee_smb_boot) ? 224K : 226K
+	/* EE SMB adds a 4 KiB disc DMA buffer above the 64 KiB network region. */
+	smb	: ORIGIN = 0x000C0000, LENGTH = DEFINED(__ee_smb_boot) ? 68K : 64K
+	ramD0	: ORIGIN = ORIGIN(smb) + LENGTH(smb), LENGTH = 0x00100000 - ORIGIN(ramD0)
 }
 
 PHDRS {
   text PT_LOAD;
+  smb PT_LOAD;
 }
 
 
 SECTIONS {
+	.smb : {
+		obj/smb/*.o(.text* .rodata* .data* .sdata* .rdata* .lit4 .lit8)
+		*(.text.ee_smb_boot)
+	} >smb :smb
+
+	.smb.bss ALIGN(128) (NOLOAD) : {
+		obj/smb/*.o(.sbss* .bss* .scommon COMMON)
+		*(.bss.ee_smb_boot)
+	} >smb :smb
+
 	.text : {
 		_ftext = . ;
 		*(.text)

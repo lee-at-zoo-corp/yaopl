@@ -87,9 +87,11 @@ typedef struct
 int LoadFileInit();
 void LoadFileExit();
 int LoadModule(const char *path, int arg_len, const char *args);
-int LoadMemModule(int mode, void *modptr, unsigned int modsize, int arg_len, const char *args);
+int LoadMemModule(int mode, void *modptr, unsigned int modsize, int arg_len, const char *args, int *mod_result);
+int UnpackToIop(void *iopmem, unsigned int allocation, const void *source, unsigned int size);
 int GetOPLModInfo(int id, void **pointer, unsigned int *size);
 int LoadOPLModule(int id, int mode, int arg_len, const char *args);
+int LoadOPLModuleResult(int id, int mode, int arg_len, const char *args, int *mod_result);
 int LoadElf(const char *path, t_ExecData *data);
 void ChangeModuleName(const char *name, const char *newname);
 #ifdef __EESIO_DEBUG
